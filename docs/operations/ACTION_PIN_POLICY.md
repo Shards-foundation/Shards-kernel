@@ -4,18 +4,20 @@ The repository requires third-party `uses:` references to be pinned to a
 **full immutable Git commit SHA** or a container SHA-256 digest. Relative,
 repository-owned `./` actions may remain local.
 
-## Verified upstream release provenance (6 November 2026)
+## Verified upstream release provenance
 
 | Action repository | Release tag | Pinned commit (40 hex digits) | Steps |
 | --- | --- | --- | --- |
-| `github/codeql-action` | `v4.39.3` | `33d7b85da1a04171e211befe2c739303b9a4c066` | init, analyze, autobuild |
+| `github/codeql-action` | `v4.39.4` | `1bd86f2fdb4b86187fa4059f16f31a3202acc9ea` | init, analyze, autobuild |
 | `actions/jekyll-build-pages` | `v1.0.13` | `44a6e6beabd48582f863aeeb6cb2151cc1716697` | build |
 
 Both refs were resolved from the official upstream GitHub repository tags,
-not inferred from short hashes. The CodeQL tags `v4` and `v4.39.3`
-were annotated tags pointing to the same commit on the verification date.
-The Jekyll tags `v1` and `v1.0.13` pointed directly to the same
-commit.
+not inferred from short hashes. On 2 December 2026, the CodeQL `v4.39.4`
+annotated tag object `e0462179768953fd6790193e15caaef674ff709e` was verified
+to dereference to the pinned commit above. The tag object is unsigned;
+GitHub reports the target commit signature as verified and valid.
+On 6 November 2026, the Jekyll tags `v1` and `v1.0.13` were verified
+to point directly to the same commit.
 
 **Maintenance obligation:** SHA pinning is only a supply-chain immutability
 control; it does not imply a dependency is secure indefinitely. Keep
@@ -28,6 +30,7 @@ vulnerability by indefinitely holding an obsolete hash.
 `tests/test_workflow_action_pins.py` checks every workflow in
 `.github/workflows`, rejects floating remote refs, and asserts that
 all CodeQL and Jekyll steps resolve to the verified release commits above.
+It also checks the release annotation on every CodeQL action reference.
 An upstream source repository moving its major-version tag will not silently
 change the code run by existing Shards-Kernel workflows.
 
