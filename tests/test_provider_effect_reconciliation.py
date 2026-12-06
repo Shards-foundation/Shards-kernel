@@ -7,6 +7,7 @@ import os
 import re
 import runpy
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -879,6 +880,67 @@ def _p3_stat(path: Path) -> tuple[int, int, int, int, int, int]:
     return int(uid), int(gid), int(mode, 8), int(inode), int(size), int(mtime)
 
 
+def _p3_group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _p3_stop_entrant(entrant: subprocess.Popen[str], go: Path) -> None:
+    """Release the shim pause and reap the whole entrant group with bounds."""
+    go.touch(exist_ok=True)
+    pgid = entrant.pid
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if entrant.poll() is not None and not _p3_group_exists(pgid):
+            break
+        time.sleep(0.05)
+    if _p3_group_exists(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        entrant.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        entrant.kill()
+        try:
+            entrant.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    for pipe in (entrant.stdout, entrant.stderr):
+        if pipe is not None and not pipe.closed:
+            pipe.close()
+
+
+def _p3_assert_no_group(pgid: int) -> None:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if not _p3_group_exists(pgid):
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"orphan process remains in group {pgid}")
+
+
+def _p3_pids_containing(fragment: str) -> list[int]:
+    pids = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmd = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode(
+                errors="replace"
+            )
+        except OSError:
+            continue
+        if fragment in cmd:
+            pids.append(int(entry.name))
+    return pids
+
+
+
 def _p3_traversable_base() -> Path:
     base = Path(tempfile.mkdtemp(prefix="shards-p3-"))
     # The unprivileged service identity must traverse this temp root.
@@ -1341,6 +1403,7 @@ def test_incident_runbook_working_copy_rejects_a_delayed_entrant():
     ready = base / "entrant-ready"
     go = base / "entrant-go"
     entrant = None
+    pgid = None
 
     try:
         _p3_make_dir(snapshot, _ROOT, 0o700)
@@ -1360,6 +1423,7 @@ def test_incident_runbook_working_copy_rejects_a_delayed_entrant():
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            start_new_session=True,
             env={
                 **os.environ,
                 "LC_ALL": "C",
@@ -1369,6 +1433,7 @@ def test_incident_runbook_working_copy_rejects_a_delayed_entrant():
                 "PAUSE_GO": str(go),
             },
         )
+        pgid = entrant.pid
 
         deadline = time.monotonic() + 15
         while not ready.exists():
@@ -1419,9 +1484,117 @@ def test_incident_runbook_working_copy_rejects_a_delayed_entrant():
                 == hash_before
             )
     finally:
-        if entrant is not None and entrant.poll() is None:
-            entrant.kill()
-            entrant.communicate()
+        if entrant is not None:
+            _p3_stop_entrant(entrant, go)
+        if pgid is not None:
+            _p3_assert_no_group(pgid)
+            assert _p3_pids_containing(str(shim)) == []
+        _p3_privileged(["rm", "-rf", str(base)])
+
+
+def test_incident_runbook_delayed_entrant_cleanup_is_bounded():
+    """A publisher failure before the pause is released must not hang cleanup."""
+    _p3_require_two_identities()
+    doc = (
+        Path(__file__).resolve().parents[1]
+        / "docs/operations/GITHUB_ISSUE_LABEL_OPERATOR.md"
+    ).read_text(encoding="utf-8")
+    block = _p3_doc_block(doc, "reconcile-<id>", "install -d", "sudo cp", "sudo mv")
+
+    base = _p3_traversable_base()
+    evidence = base / "evidence"
+    live = base / "live"
+    reconcile = base / "reconcile"
+    signed = base / "signed.json"
+    snapshot = evidence / "incident-test"
+    final = reconcile / "reconcile-test"
+    staging = reconcile / ".reconcile-test.staging"
+    audit = "audit.sqlite3"
+    journal = "provider-journal.sqlite3"
+
+    sources = {}
+    for name in (audit, journal):
+        source = base / f"source-{name}"
+        source.write_bytes(f"payload:{name}".encode())
+        sources[name] = source
+
+    script = _p3_substitute_block(
+        block,
+        evidence_base=evidence,
+        live_base=live,
+        reconcile_base=reconcile,
+        signed=signed,
+    )
+
+    shim_dir = base / "bin"
+    shim_dir.mkdir()
+    real_sudo = shutil.which("sudo")
+    assert real_sudo is not None
+    shim = shim_dir / "sudo"
+    shim.write_text(
+        "#!/bin/bash\n"
+        'if [[ "$*" == *"mkdir"*"$PAUSE_STAGING"* && ! -e "$PAUSE_READY" ]]; then\n'
+        '    : > "$PAUSE_READY"\n'
+        '    while [ ! -e "$PAUSE_GO" ]; do sleep 0.05; done\n'
+        "fi\n"
+        f'exec {real_sudo} "$@"\n'
+    )
+    shim.chmod(0o755)
+
+    ready = base / "entrant-ready"
+    go = base / "entrant-go"
+    entrant = None
+    pgid = None
+
+    try:
+        _p3_make_dir(snapshot, _ROOT, 0o700)
+        for name in (audit, journal):
+            _p3_install(sources[name], snapshot / name, _ROOT, 0o400)
+
+        entrant = subprocess.Popen(
+            ["bash", "-euo", "pipefail", "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+            env={
+                **os.environ,
+                "LC_ALL": "C",
+                "PATH": f"{shim_dir}:{os.environ['PATH']}",
+                "PAUSE_STAGING": str(staging),
+                "PAUSE_READY": str(ready),
+                "PAUSE_GO": str(go),
+            },
+        )
+        pgid = entrant.pid
+
+        deadline = time.monotonic() + 15
+        while not ready.exists():
+            if entrant.poll() is not None or time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        assert ready.exists(), (
+            entrant.stderr.read()
+            if entrant.poll() is not None
+            else "entrant did not pause"
+        )
+
+        # Force the publisher to fail before the pause is released.
+        _p3_make_dir(final, _ROOT, 0o700)
+        publisher = _p3_run_operator(script)
+        assert publisher.returncode != 0
+
+        started = time.monotonic()
+        _p3_stop_entrant(entrant, go)
+        elapsed = time.monotonic() - started
+        assert elapsed < 15
+        _p3_assert_no_group(pgid)
+        assert _p3_pids_containing(str(shim)) == []
+    finally:
+        if entrant is not None:
+            _p3_stop_entrant(entrant, go)
+        if pgid is not None:
+            _p3_assert_no_group(pgid)
         _p3_privileged(["rm", "-rf", str(base)])
 
 

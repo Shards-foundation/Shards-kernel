@@ -377,9 +377,10 @@ sudo chmod 0600 \
   /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging/audit.sqlite3 \
   /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging/provider-journal.sqlite3
 
-# Publish without nesting. -T makes an existing destination directory an
-# error instead of a container for this staging tree, so a concurrent
-# publication cannot absorb it.
+# Publish without nesting. -T refuses to treat an existing destination
+# directory as a container for this staging tree; it can still replace an
+# empty destination directory, so the post-acquisition checks above are
+# required.
 sudo mv -T \
   /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging \
   /var/lib/shards-kernel-reconcile/reconcile-<id>
