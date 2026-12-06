@@ -744,7 +744,7 @@ def test_incident_runbook_permissions_work_from_an_unprivileged_sudo_shell():
     # pytest's tmp_path ancestors are 0700, which the service identity cannot
     # traverse. Use a traversable base, as /var/lib/shards-kernel is on a host.
     base = Path(tempfile.mkdtemp(prefix="shards-p3-"))
-    os.chmod(base, 0o755)
+    os.chmod(base, 0o711)
     snapshot = base / "incident-test"
     work = base / "reconcile-test"
     audit = "audit.sqlite3"
