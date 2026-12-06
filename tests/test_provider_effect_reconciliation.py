@@ -873,6 +873,13 @@ def _p3_stat(path: Path) -> tuple[int, int, int, int, int, int]:
     return int(uid), int(gid), int(mode, 8), int(inode), int(size), int(mtime)
 
 
+def _p3_traversable_base() -> Path:
+    base = Path(tempfile.mkdtemp(prefix="shards-p3-"))
+    # The unprivileged service identity must traverse this temp root.
+    os.chmod(base, 0o711)  # nosec B103 - intentional traversal for UID 65534
+    return base
+
+
 def test_incident_runbook_snapshot_uses_explicit_filenames_from_an_unprivileged_shell():
     """The preserved-snapshot commands must not rely on unprivileged globs.
 
@@ -896,8 +903,7 @@ def test_incident_runbook_snapshot_uses_explicit_filenames_from_an_unprivileged_
 
     # pytest's tmp_path ancestors are 0700, which the service identity cannot
     # traverse. Use a traversable base, as /var/lib/shards-kernel is on a host.
-    base = Path(tempfile.mkdtemp(prefix="shards-p3-"))
-    os.chmod(base, 0o711)
+    base = _p3_traversable_base()
     snapshot = base / "incident-test"
     audit = "audit.sqlite3"
     journal = "provider-journal.sqlite3"
@@ -981,8 +987,7 @@ def test_incident_runbook_preservation_refuses_a_reused_incident_id():
     assert "sudo mkdir -m 0700 /var/lib/shards-kernel-incident/incident-<id>" in block
     assert "set -euo pipefail" in block
 
-    base = Path(tempfile.mkdtemp(prefix="shards-p3-"))
-    os.chmod(base, 0o711)
+    base = _p3_traversable_base()
     evidence = base / "evidence"
     live = base / "live"
     reconcile = base / "reconcile"
@@ -1122,8 +1127,7 @@ def test_incident_runbook_working_copy_stages_in_root_controlled_tree():
     ):
         assert required in block, required
 
-    base = Path(tempfile.mkdtemp(prefix="shards-p3-"))
-    os.chmod(base, 0o711)
+    base = _p3_traversable_base()
     evidence = base / "evidence"
     live = base / "live"
     reconcile = base / "reconcile"
@@ -1194,8 +1198,7 @@ def test_incident_runbook_working_copy_refuses_pre_existing_symlink():
     ).read_text(encoding="utf-8")
     block = _p3_doc_block(doc, "reconcile-<id>", "install -d", "sudo cp", "sudo mv")
 
-    base = Path(tempfile.mkdtemp(prefix="shards-p3-"))
-    os.chmod(base, 0o711)
+    base = _p3_traversable_base()
     evidence = base / "evidence"
     live = base / "live"
     reconcile = base / "reconcile"
