@@ -349,9 +349,11 @@ sudo test ! -L /var/lib/shards-kernel-reconcile/reconcile-<id>
 sudo test ! -e /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
 sudo test ! -L /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
 
-# Fresh root-controlled staging; the service has no access to it.
-sudo install -d -o root -g root -m 0700 \
-  /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
+# Fresh root-controlled staging; the service has no access to it. mkdir is
+# exclusive, so a concurrent invocation with the same ID fails closed.
+sudo mkdir -m 0700 /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
+sudo chown root:root /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
+sudo chmod 0700 /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
 
 # Copy from the root-only snapshot. Refuse a symlinked source so the copy
 # cannot be redirected.

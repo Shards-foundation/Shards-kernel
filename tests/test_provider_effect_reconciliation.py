@@ -1115,7 +1115,8 @@ def test_incident_runbook_working_copy_stages_in_root_controlled_tree():
         "sudo test ! -L /var/lib/shards-kernel-reconcile/reconcile-<id>",
         "sudo test ! -e /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging",
         "sudo test ! -L /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging",
-        "sudo install -d -o root -g root -m 0700",
+        "sudo mkdir -m 0700 /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging",
+        "sudo chown root:root /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging",
         ".reconcile-<id>.staging",
         "sudo mv",
     ):
