@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -857,12 +858,17 @@ def _p3_substitute_block(
     return text.replace("sudo ", "sudo -n ")
 
 
-def _p3_run_operator(script: str) -> subprocess.CompletedProcess:
+def _p3_run_operator(
+    script: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess:
+    merged = {**os.environ, "LC_ALL": "C"}
+    if env:
+        merged.update(env)
     return subprocess.run(
         ["bash", "-euo", "pipefail", "-c", script],
         capture_output=True,
         text=True,
-        env={**os.environ, "LC_ALL": "C"},
+        env=merged,
     )
 
 
@@ -1123,7 +1129,7 @@ def test_incident_runbook_working_copy_stages_in_root_controlled_tree():
         "sudo mkdir -m 0700 /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging",
         "sudo chown root:root /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging",
         ".reconcile-<id>.staging",
-        "sudo mv",
+        "sudo mv -T",
     ):
         assert required in block, required
 
@@ -1240,7 +1246,16 @@ def test_incident_runbook_working_copy_refuses_pre_existing_symlink():
             )
         )
         assert result.returncode != 0, "the recipe must refuse a pre-existing path"
-        assert not staging.exists()
+        # The block acquires the staging directory before the destination
+        # re-check, so a root-owned staging directory may remain. It must be
+        # outside the handed-off tree and must not be nested in it.
+        assert staging.exists()
+        assert _p3_stat(staging)[:3] == (*_ROOT, 0o700)
+        assert final.is_symlink()
+        assert (
+            _p3_privileged(["test", "!", "-e", str(final / staging.name)]).returncode
+            == 0
+        )
         assert _p3_stat(sentinel) == before_stat
         assert _p3_privileged(["cat", str(sentinel)]).stdout == before_content
 
@@ -1264,6 +1279,149 @@ def test_incident_runbook_working_copy_refuses_pre_existing_symlink():
         assert copied.returncode == 0, copied.stderr
         assert _p3_privileged(["cat", str(old_sentinel)]).stdout != "OLD-SENTINEL"
     finally:
+        _p3_privileged(["rm", "-rf", str(base)])
+
+
+def test_incident_runbook_working_copy_rejects_a_delayed_entrant():
+    """A delayed same-ID invocation must not nest its staging tree in the final.
+
+    The entrant pauses immediately before the exclusive staging mkdir. The
+    publisher then runs the whole documented block and hands the final
+    directory to the service. The entrant resumes, its mkdir now succeeds
+    because the staging path was renamed, and the post-mkdir destination
+    re-check must stop it before mv.
+    """
+    _p3_require_two_identities()
+    doc = (
+        Path(__file__).resolve().parents[1]
+        / "docs/operations/GITHUB_ISSUE_LABEL_OPERATOR.md"
+    ).read_text(encoding="utf-8")
+    block = _p3_doc_block(doc, "reconcile-<id>", "install -d", "sudo cp", "sudo mv")
+
+    base = _p3_traversable_base()
+    evidence = base / "evidence"
+    live = base / "live"
+    reconcile = base / "reconcile"
+    signed = base / "signed.json"
+    snapshot = evidence / "incident-test"
+    final = reconcile / "reconcile-test"
+    staging = reconcile / ".reconcile-test.staging"
+    audit = "audit.sqlite3"
+    journal = "provider-journal.sqlite3"
+
+    sources = {}
+    for name in (audit, journal):
+        source = base / f"source-{name}"
+        source.write_bytes(f"payload:{name}".encode())
+        sources[name] = source
+
+    script = _p3_substitute_block(
+        block,
+        evidence_base=evidence,
+        live_base=live,
+        reconcile_base=reconcile,
+        signed=signed,
+    )
+
+    shim_dir = base / "bin"
+    shim_dir.mkdir()
+    real_sudo = shutil.which("sudo")
+    assert real_sudo is not None
+    shim = shim_dir / "sudo"
+    shim.write_text(
+        "#!/bin/bash\n"
+        'if [[ "$*" == *"mkdir"*"$PAUSE_STAGING"* && ! -e "$PAUSE_READY" ]]; then\n'
+        '    : > "$PAUSE_READY"\n'
+        '    while [ ! -e "$PAUSE_GO" ]; do sleep 0.05; done\n'
+        "fi\n"
+        f'exec {real_sudo} "$@"\n'
+    )
+    shim.chmod(0o755)
+
+    ready = base / "entrant-ready"
+    go = base / "entrant-go"
+    entrant = None
+
+    try:
+        _p3_make_dir(snapshot, _ROOT, 0o700)
+        for name in (audit, journal):
+            _p3_install(sources[name], snapshot / name, _ROOT, 0o400)
+
+        evidence_before = {
+            name: (
+                _p3_stat(snapshot / name),
+                _p3_privileged(["sha256sum", str(snapshot / name)]).stdout,
+            )
+            for name in (audit, journal)
+        }
+
+        entrant = subprocess.Popen(
+            ["bash", "-euo", "pipefail", "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={
+                **os.environ,
+                "LC_ALL": "C",
+                "PATH": f"{shim_dir}:{os.environ['PATH']}",
+                "PAUSE_STAGING": str(staging),
+                "PAUSE_READY": str(ready),
+                "PAUSE_GO": str(go),
+            },
+        )
+
+        deadline = time.monotonic() + 15
+        while not ready.exists():
+            if entrant.poll() is not None or time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        assert ready.exists(), (
+            entrant.stderr.read()
+            if entrant.poll() is not None
+            else "entrant did not pause"
+        )
+
+        publisher = _p3_run_operator(script)
+        assert publisher.returncode == 0, publisher.stderr
+        final_stat = _p3_stat(final)
+        assert sorted(
+            _p3_privileged(["ls", "-1A", str(final)]).stdout.split()
+        ) == [audit, journal]
+
+        go.touch()
+        out, err = entrant.communicate(timeout=30)
+        assert entrant.returncode != 0, (out, err)
+
+        assert (
+            _p3_privileged(["test", "!", "-e", str(final / staging.name)]).returncode
+            == 0
+        )
+        assert _p3_stat(final) == final_stat
+        assert sorted(
+            _p3_privileged(["ls", "-1A", str(final)]).stdout.split()
+        ) == [audit, journal]
+        assert _p3_stat(final)[:3] == (*_SERVICE, 0o700)
+        for name in (audit, journal):
+            assert _p3_stat(final / name)[:3] == (*_SERVICE, 0o600)
+            assert (
+                _p3_privileged(["sha256sum", str(final / name)]).stdout.split()[0]
+                == _p3_privileged(["sha256sum", str(snapshot / name)]).stdout.split()[0]
+            )
+
+        # The entrant's failed staging directory is root-owned, outside final.
+        assert staging.exists()
+        assert _p3_stat(staging)[:3] == (*_ROOT, 0o700)
+
+        for name, (stat_before, hash_before) in evidence_before.items():
+            assert _p3_stat(snapshot / name) == stat_before
+            assert (
+                _p3_privileged(["sha256sum", str(snapshot / name)]).stdout
+                == hash_before
+            )
+    finally:
+        if entrant is not None and entrant.poll() is None:
+            entrant.kill()
+            entrant.communicate()
         _p3_privileged(["rm", "-rf", str(base)])
 
 

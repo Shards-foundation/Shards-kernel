@@ -342,10 +342,7 @@ set -euo pipefail
 sudo test ! -L /var/lib/shards-kernel-reconcile
 sudo install -d -o root -g root -m 0711 /var/lib/shards-kernel-reconcile
 
-# Fail closed on a pre-existing destination or staging path, including a
-# dangling symlink. Investigate instead of reusing either path.
-sudo test ! -e /var/lib/shards-kernel-reconcile/reconcile-<id>
-sudo test ! -L /var/lib/shards-kernel-reconcile/reconcile-<id>
+# Fail closed on a pre-existing staging path, including a dangling symlink.
 sudo test ! -e /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
 sudo test ! -L /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
 
@@ -354,6 +351,12 @@ sudo test ! -L /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
 sudo mkdir -m 0700 /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
 sudo chown root:root /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
 sudo chmod 0700 /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
+
+# Re-check the destination after acquiring the staging directory. Another
+# invocation may have published it while this one was between the checks and
+# the mkdir.
+sudo test ! -e /var/lib/shards-kernel-reconcile/reconcile-<id>
+sudo test ! -L /var/lib/shards-kernel-reconcile/reconcile-<id>
 
 # Copy from the root-only snapshot. Refuse a symlinked source so the copy
 # cannot be redirected.
@@ -374,13 +377,21 @@ sudo chmod 0600 \
   /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging/audit.sqlite3 \
   /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging/provider-journal.sqlite3
 
-# Publish with one rename, then hand the directory to the service last.
-sudo mv \
+# Publish without nesting. -T makes an existing destination directory an
+# error instead of a container for this staging tree, so a concurrent
+# publication cannot absorb it.
+sudo mv -T \
   /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging \
   /var/lib/shards-kernel-reconcile/reconcile-<id>
 sudo chown shards-kernel:shards-kernel \
   /var/lib/shards-kernel-reconcile/reconcile-<id>
 ```
+
+If the destination appears after the staging directory is created, the block
+stops. The staging directory remains root-owned under the root-owned parent
+and is not inside the handed-off tree. Do not recursively delete the
+service-owned destination; investigate and remove the stale root-owned
+staging directory explicitly, or use a new ID.
 
 Confirm the working copy is byte-identical to the preserved snapshot before
 running anything:
