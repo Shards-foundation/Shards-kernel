@@ -514,6 +514,78 @@ def test_reconcile_does_not_apply_an_earlier_denial_to_a_later_intent(tmp_path):
     assert incident["request_id"] == "req-same"
 
 
+def test_journal_backed_repeated_binding_is_effect_accounted(tmp_path):
+    """A surviving terminal row refers to one effect, not a new unmatched one.
+
+    Same-binding intents derive the same operation id, and a terminal journal
+    row blocks re-dispatch (``test_existing_label_is_idempotent_and_does_not_post``
+    proves the provider never sends a second POST). The repeated intent can
+    therefore only describe the already-recorded effect.
+    """
+    audit_path = tmp_path / "audit.sqlite3"
+    journal_path = tmp_path / "journal.sqlite3"
+    audit = _Audit(audit_path)
+    journal = ProviderEffectJournal(str(journal_path))
+    params = _params(31)
+    audit.intent("req-terminal", "t" * 64, params)
+    audit.intent("req-terminal", "t" * 64, params)
+    audit.outcome("req-terminal", "t" * 64, params, allow=True)
+    operation = _journal_record(
+        journal, "req-terminal", "t" * 64, params, SUCCEEDED
+    )
+
+    report = rec.reconcile(audit_path, journal_path)
+
+    assert report["status"] == "CLEAN"
+    [record] = report["records"]
+    assert record["operation_id"] == operation
+    assert record["classification"] == rec.COMPLETE_SUCCEEDED
+    assert report["audit_only_incidents"] == []
+    assert report["audit_only_pre_dispatch"] == []
+
+
+def test_journal_backed_interleaved_binding_stays_attention_when_open(tmp_path):
+    audit_path = tmp_path / "audit.sqlite3"
+    journal_path = tmp_path / "journal.sqlite3"
+    audit = _Audit(audit_path)
+    journal = ProviderEffectJournal(str(journal_path))
+    params = _params(32)
+    audit.intent("req-interleaved", "u" * 64, params)
+    audit.outcome("req-interleaved", "u" * 64, params, allow=True)
+    audit.intent("req-interleaved", "u" * 64, params)
+    operation = _journal_record(
+        journal, "req-interleaved", "u" * 64, params, INTENT
+    )
+
+    report = rec.reconcile(audit_path, journal_path)
+
+    assert report["status"] == "ATTENTION"
+    [record] = report["records"]
+    assert record["operation_id"] == operation
+    assert record["classification"] == rec.OPEN_OPERATION
+
+
+def test_journal_backed_not_applied_with_allow_outcome_is_incident(tmp_path):
+    audit_path = tmp_path / "audit.sqlite3"
+    journal_path = tmp_path / "journal.sqlite3"
+    audit = _Audit(audit_path)
+    journal = ProviderEffectJournal(str(journal_path))
+    params = _params(33)
+    audit.intent("req-not-applied", "v" * 64, params)
+    audit.intent("req-not-applied", "v" * 64, params)
+    audit.outcome("req-not-applied", "v" * 64, params, allow=True)
+    operation = _journal_record(
+        journal, "req-not-applied", "v" * 64, params, NOT_APPLIED
+    )
+
+    report = rec.reconcile(audit_path, journal_path)
+
+    assert report["status"] == "INCIDENT"
+    [record] = report["records"]
+    assert record["operation_id"] == operation
+    assert record["classification"] == rec.INCIDENT_OUTCOME_MISMATCH
+
+
 def test_audit_binding_requires_request_permit_and_params():
     assert (
         rec._audit_binding(
@@ -678,7 +750,9 @@ def _p3_as(uid: int, gid: int, argv: list[str]) -> subprocess.CompletedProcess:
     )
 
 
-def _p3_shell_as_operator(script: str) -> subprocess.CompletedProcess:
+def _p3_shell_as_operator(script: str, *args: str) -> subprocess.CompletedProcess:
+    argv = ["bash", "-c", script, "_", *args]
+    env = {**os.environ, "LC_ALL": "C"}
     if os.geteuid() == 0:
         return subprocess.run(
             [
@@ -687,14 +761,40 @@ def _p3_shell_as_operator(script: str) -> subprocess.CompletedProcess:
                 f"--regid={_FAKE_OPERATOR[1]}",
                 "--clear-groups",
                 "--",
-                "bash",
-                "-c",
-                script,
+                *argv,
             ],
             capture_output=True,
             text=True,
+            env=env,
         )
-    return subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    return subprocess.run(argv, capture_output=True, text=True, env=env)
+
+
+def _p3_expand_as_caller(operand: str) -> list[str]:
+    """Return the argv the unprivileged invoking shell would pass on."""
+    result = _p3_shell_as_operator('set -- $1; printf "%s\\n" "$@"', operand)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.splitlines()
+
+
+def _p3_run_as(
+    identity: tuple[int, int], argv: list[str]
+) -> subprocess.CompletedProcess:
+    """Execute argv as the identity the documented command elevates to."""
+    prefixed = ["env", "LC_ALL=C", *argv]
+    if os.geteuid() == 0:
+        if identity == _ROOT:
+            return subprocess.run(prefixed, capture_output=True, text=True)
+        return _p3_as(identity[0], identity[1], prefixed)
+    if identity == _ROOT:
+        return subprocess.run(
+            ["sudo", "-n", *prefixed], capture_output=True, text=True
+        )
+    return subprocess.run(
+        ["sudo", "-n", "-u", f"#{identity[0]}", *prefixed],
+        capture_output=True,
+        text=True,
+    )
 
 
 def _p3_install(src: Path, dst: Path, owner: tuple[int, int], mode: int) -> None:
@@ -768,20 +868,41 @@ def test_incident_runbook_permissions_work_from_an_unprivileged_sudo_shell():
         for name in (audit, journal):
             _p3_install(snapshot / name, work / name, _ROOT, 0o400)
 
-        sudo = "" if os.geteuid() == 0 else "sudo -n "
-
-        # The old glob form fails before any elevated command can help.
+        # The documented commands elevate to root, except the final
+        # service-owned checksum, which runs as the service account.
         glob_cases = [
-            f"{sudo}chmod 0400 {snapshot}/*",
-            f"{sudo}chown 65534:65534 {work}/*.sqlite3",
-            f"{sudo}chmod 0600 {work}/*.sqlite3",
-            f"{sudo}sha256sum {snapshot}/*.sqlite3",
-            f"{sudo}sha256sum {work}/*.sqlite3",
+            (_ROOT, ["chmod", "0400"], f"{snapshot}/*"),
+            (_ROOT, ["chown", "65534:65534"], f"{work}/*.sqlite3"),
+            (_ROOT, ["chmod", "0600"], f"{work}/*.sqlite3"),
+            (_ROOT, ["sha256sum"], f"{snapshot}/*.sqlite3"),
+            (_SERVICE, ["sha256sum"], f"{work}/*.sqlite3"),
         ]
-        for script in glob_cases:
-            result = _p3_shell_as_operator(script)
-            assert result.returncode != 0, script
-            assert "No such file or directory" in (result.stderr + result.stdout), script
+
+        # The invoking shell cannot expand the pattern, so the literal operand
+        # reaches the elevated command and that command fails ENOENT.
+        for identity, prefix, operand in glob_cases:
+            expanded = _p3_expand_as_caller(operand)
+            assert expanded == [operand], (operand, expanded)
+            result = _p3_run_as(identity, [*prefix, *expanded])
+            assert result.returncode != 0, (identity, prefix, operand)
+            assert "No such file or directory" in (
+                result.stderr + result.stdout
+            ), (prefix, operand, result.stderr)
+
+        # Where a real unprivileged sudo caller exists, run the exact
+        # documented command through that caller shell as well.
+        if os.geteuid() != 0:
+            for identity, prefix, operand in glob_cases:
+                command = " ".join([*prefix, operand])
+                if identity == _ROOT:
+                    script = f"sudo -n env LC_ALL=C {command}"
+                else:
+                    script = f"sudo -n -u '#{identity[0]}' env LC_ALL=C {command}"
+                result = _p3_shell_as_operator(script)
+                assert result.returncode != 0, script
+                assert "No such file or directory" in (
+                    result.stderr + result.stdout
+                ), (script, result.stderr)
 
         # The documented explicit-filename form succeeds.
         assert _p3_privileged(["chmod", "0400", *snapshot_files]).returncode == 0

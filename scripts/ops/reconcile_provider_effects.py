@@ -354,6 +354,10 @@ def _audit_only_classifications(
             )
         except ProviderValidationError:
             continue
+        # A journal row is keyed by the deterministic operation id, so every
+        # same-binding intent refers to the same effect. A terminal row blocks
+        # re-dispatch and an open row stays ATTENTION, so per-intent pairing is
+        # only needed when no journal row survives.
         if operation_id in journal_ids:
             continue
         outcomes = paired.get(index, [])
