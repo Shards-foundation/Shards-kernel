@@ -284,12 +284,22 @@ sudo sqlite3 /var/lib/shards-kernel/github-operator/provider-journal.sqlite3 \
   ".backup '/var/lib/shards-kernel/incident-<id>/provider-journal.sqlite3'"
 sudo cp /etc/shards-kernel/github-operator.signed.json \
   /var/lib/shards-kernel/incident-<id>/
-sudo chmod 0400 /var/lib/shards-kernel/incident-<id>/*
+sudo chmod 0400 \
+  /var/lib/shards-kernel/incident-<id>/audit.sqlite3 \
+  /var/lib/shards-kernel/incident-<id>/provider-journal.sqlite3 \
+  /var/lib/shards-kernel/incident-<id>/github-operator.signed.json
 ```
 
 The directory is **root-owned and root-only**. Record `sha256sum`, inode,
 size and mtime of every preserved file. Do not edit, repair or re-sign
 either database.
+
+Name every preserved file explicitly. The invoking shell expands a `*` or
+`*.sqlite3` operand **before** `sudo` changes identity, and an unprivileged
+caller cannot enumerate a root-only `0700` directory. The unexpanded pattern
+then reaches `chmod`/`chown`/`sha256sum` as a literal string and fails with
+`No such file or directory`, even though the elevated command itself is
+permitted. Do not loosen the snapshot permissions to make a glob work.
 
 The reconciler must run as an unprivileged account, so it cannot read that
 root-only snapshot directly. Make a disposable working copy owned by the
@@ -303,18 +313,23 @@ sudo cp \
   /var/lib/shards-kernel/incident-<id>/provider-journal.sqlite3 \
   /var/lib/shards-kernel/github-operator/reconcile-<id>/
 sudo chown shards-kernel:shards-kernel \
-  /var/lib/shards-kernel/github-operator/reconcile-<id>/*.sqlite3
+  /var/lib/shards-kernel/github-operator/reconcile-<id>/audit.sqlite3 \
+  /var/lib/shards-kernel/github-operator/reconcile-<id>/provider-journal.sqlite3
 sudo chmod 0600 \
-  /var/lib/shards-kernel/github-operator/reconcile-<id>/*.sqlite3
+  /var/lib/shards-kernel/github-operator/reconcile-<id>/audit.sqlite3 \
+  /var/lib/shards-kernel/github-operator/reconcile-<id>/provider-journal.sqlite3
 ```
 
 Confirm the working copy is byte-identical to the preserved snapshot before
 running anything:
 
 ```bash
-sudo sha256sum /var/lib/shards-kernel/incident-<id>/*.sqlite3
+sudo sha256sum \
+  /var/lib/shards-kernel/incident-<id>/audit.sqlite3 \
+  /var/lib/shards-kernel/incident-<id>/provider-journal.sqlite3
 sudo -u shards-kernel sha256sum \
-  /var/lib/shards-kernel/github-operator/reconcile-<id>/*.sqlite3
+  /var/lib/shards-kernel/github-operator/reconcile-<id>/audit.sqlite3 \
+  /var/lib/shards-kernel/github-operator/reconcile-<id>/provider-journal.sqlite3
 ```
 
 The working directory is writable by the service account so SQLite can create

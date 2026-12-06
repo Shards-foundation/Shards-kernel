@@ -286,18 +286,61 @@ def _is_pre_dispatch_denial(entry: dict[str, Any]) -> bool:
     return any(error.startswith(prefix) for prefix in _PRE_DISPATCH_DENIAL_PREFIXES)
 
 
+def _audit_binding(entry: dict[str, Any]) -> Optional[tuple[str, str, str]]:
+    """Return the request/permit/params binding an entry can correlate on."""
+    request_id = entry.get("request_id")
+    permit_id = entry.get("permit_digest")
+    params_hash = entry.get("params_hash")
+    if not isinstance(request_id, str) or not request_id:
+        return None
+    if not isinstance(permit_id, str) or not permit_id:
+        return None
+    if not isinstance(params_hash, str) or not params_hash:
+        return None
+    return request_id, permit_id, params_hash
+
+
+def _pair_outcomes_with_intents(
+    entries: list[dict[str, Any]],
+) -> dict[int, list[dict[str, Any]]]:
+    """Assign each outcome to the nearest preceding intent with its binding.
+
+    A single outcome must not clear more than one intent, and an outcome that
+    precedes an intent is not evidence about it. Otherwise a repeated
+    same-binding intent, or an earlier attempt's denial, could mask a lost
+    journal row for a later effect.
+    """
+    latest_intent: dict[tuple[str, str, str], int] = {}
+    paired: dict[int, list[dict[str, Any]]] = {}
+    for index, entry in enumerate(entries):
+        if entry.get("tool_name") != TOOL_NAME:
+            continue
+        binding = _audit_binding(entry)
+        if binding is None:
+            continue
+        phase = entry.get("audit_phase")
+        if phase == "intent":
+            latest_intent[binding] = index
+        elif phase == "outcome":
+            intent_index = latest_intent.get(binding)
+            if intent_index is not None:
+                paired.setdefault(intent_index, []).append(entry)
+    return paired
+
+
 def _audit_only_classifications(
     entries: list[dict[str, Any]], journal_ids: set[str]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Split audit intents without a journal row into incidents and safe denials.
 
-    An intent that is followed by a matching kernel-generated pre-dispatch
-    denial cannot have produced a provider effect. Every other audit-only
+    An intent that is followed by matching kernel-generated pre-dispatch
+    denials cannot have produced a provider effect. Every other audit-only
     intent stays an incident because a lost or mismatched journal is possible.
     """
     incidents: list[dict[str, Any]] = []
     pre_dispatch: list[dict[str, Any]] = []
-    for entry in entries:
+    paired = _pair_outcomes_with_intents(entries)
+    for index, entry in enumerate(entries):
         if entry.get("audit_phase") != "intent" or entry.get("tool_name") != TOOL_NAME:
             continue
         params_hash = entry.get("params_hash")
@@ -313,15 +356,7 @@ def _audit_only_classifications(
             continue
         if operation_id in journal_ids:
             continue
-        outcomes = [
-            candidate
-            for candidate in entries
-            if candidate.get("audit_phase") == "outcome"
-            and candidate.get("tool_name") == TOOL_NAME
-            and candidate.get("request_id") == entry.get("request_id")
-            and candidate.get("permit_digest") == entry.get("permit_digest")
-            and candidate.get("params_hash") == params_hash
-        ]
+        outcomes = paired.get(index, [])
         record: dict[str, Any] = {
             "operation_id": operation_id,
             "request_id": entry.get("request_id"),
