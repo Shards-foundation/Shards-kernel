@@ -276,23 +276,40 @@ Capture both SQLite databases from the **same instant**, plus the signed
 policy and unit/environment metadata (never the secret values):
 
 ```bash
+set -euo pipefail
+
 sudo systemctl stop shards-kernel-github-operator.service
-sudo install -d -o root -g root -m 0700 /var/lib/shards-kernel/incident-<id>
+
+# Root-owned evidence parent; the service cannot traverse or modify it.
+sudo test ! -L /var/lib/shards-kernel-incident
+sudo install -d -o root -g root -m 0700 /var/lib/shards-kernel-incident
+
+# Exclusive creation: mkdir fails if the incident ID already exists, so
+# preserved evidence is never reused or overwritten.
+sudo mkdir -m 0700 /var/lib/shards-kernel-incident/incident-<id>
+sudo chown root:root /var/lib/shards-kernel-incident/incident-<id>
+sudo chmod 0700 /var/lib/shards-kernel-incident/incident-<id>
+
 sudo sqlite3 /var/lib/shards-kernel/github-operator/audit.sqlite3 \
-  ".backup '/var/lib/shards-kernel/incident-<id>/audit.sqlite3'"
+  ".backup '/var/lib/shards-kernel-incident/incident-<id>/audit.sqlite3'"
 sudo sqlite3 /var/lib/shards-kernel/github-operator/provider-journal.sqlite3 \
-  ".backup '/var/lib/shards-kernel/incident-<id>/provider-journal.sqlite3'"
+  ".backup '/var/lib/shards-kernel-incident/incident-<id>/provider-journal.sqlite3'"
 sudo cp /etc/shards-kernel/github-operator.signed.json \
-  /var/lib/shards-kernel/incident-<id>/
+  /var/lib/shards-kernel-incident/incident-<id>/
 sudo chmod 0400 \
-  /var/lib/shards-kernel/incident-<id>/audit.sqlite3 \
-  /var/lib/shards-kernel/incident-<id>/provider-journal.sqlite3 \
-  /var/lib/shards-kernel/incident-<id>/github-operator.signed.json
+  /var/lib/shards-kernel-incident/incident-<id>/audit.sqlite3 \
+  /var/lib/shards-kernel-incident/incident-<id>/provider-journal.sqlite3 \
+  /var/lib/shards-kernel-incident/incident-<id>/github-operator.signed.json
 ```
 
 The directory is **root-owned and root-only**. Record `sha256sum`, inode,
 size and mtime of every preserved file. Do not edit, repair or re-sign
 either database.
+
+The exclusive `mkdir` is deliberate. If the incident ID already exists, the
+block stops before any backup or copy; do not reuse, remove or overwrite an
+existing evidence directory to make a retry succeed. Choose a new ID after
+investigating the failed attempt.
 
 Name every preserved file explicitly. The invoking shell expands a `*` or
 `*.sqlite3` operand **before** `sudo` changes identity, and an unprivileged
@@ -338,13 +355,13 @@ sudo install -d -o root -g root -m 0700 \
 
 # Copy from the root-only snapshot. Refuse a symlinked source so the copy
 # cannot be redirected.
-sudo test -f /var/lib/shards-kernel/incident-<id>/audit.sqlite3
-sudo test ! -L /var/lib/shards-kernel/incident-<id>/audit.sqlite3
-sudo test -f /var/lib/shards-kernel/incident-<id>/provider-journal.sqlite3
-sudo test ! -L /var/lib/shards-kernel/incident-<id>/provider-journal.sqlite3
+sudo test -f /var/lib/shards-kernel-incident/incident-<id>/audit.sqlite3
+sudo test ! -L /var/lib/shards-kernel-incident/incident-<id>/audit.sqlite3
+sudo test -f /var/lib/shards-kernel-incident/incident-<id>/provider-journal.sqlite3
+sudo test ! -L /var/lib/shards-kernel-incident/incident-<id>/provider-journal.sqlite3
 sudo cp \
-  /var/lib/shards-kernel/incident-<id>/audit.sqlite3 \
-  /var/lib/shards-kernel/incident-<id>/provider-journal.sqlite3 \
+  /var/lib/shards-kernel-incident/incident-<id>/audit.sqlite3 \
+  /var/lib/shards-kernel-incident/incident-<id>/provider-journal.sqlite3 \
   /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging/
 
 # Set final file metadata while the staging tree is still root-controlled.
@@ -368,8 +385,8 @@ running anything:
 
 ```bash
 sudo sha256sum \
-  /var/lib/shards-kernel/incident-<id>/audit.sqlite3 \
-  /var/lib/shards-kernel/incident-<id>/provider-journal.sqlite3
+  /var/lib/shards-kernel-incident/incident-<id>/audit.sqlite3 \
+  /var/lib/shards-kernel-incident/incident-<id>/provider-journal.sqlite3
 sudo -u shards-kernel sha256sum \
   /var/lib/shards-kernel-reconcile/reconcile-<id>/audit.sqlite3 \
   /var/lib/shards-kernel-reconcile/reconcile-<id>/provider-journal.sqlite3

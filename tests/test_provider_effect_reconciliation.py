@@ -692,6 +692,11 @@ def test_incident_runbook_uses_a_readable_working_copy_and_honest_exit_code():
     assert "sudo install -d -m 0700 /var/lib/shards-kernel/incident-<id>" not in doc
     assert (
         "sudo install -d -o root -g root -m 0700 /var/lib/shards-kernel/incident-<id>"
+        not in doc
+    )
+    assert "sudo mkdir -m 0700 /var/lib/shards-kernel-incident/incident-<id>" in doc
+    assert (
+        "sudo install -d -o root -g root -m 0700 /var/lib/shards-kernel-incident"
         in doc
     )
     assert "sudo -u shards-kernel install -d -m 0700" not in doc
@@ -834,9 +839,18 @@ def _p3_doc_block(doc: str, *markers: str) -> str:
     raise AssertionError(f"documented block not found: {markers}")
 
 
-def _p3_substitute_block(block: str, state_base: Path, reconcile_base: Path) -> str:
+def _p3_substitute_block(
+    block: str,
+    *,
+    evidence_base: Path,
+    live_base: Path,
+    reconcile_base: Path,
+    signed: Path,
+) -> str:
     text = block.replace("/var/lib/shards-kernel-reconcile", str(reconcile_base))
-    text = text.replace("/var/lib/shards-kernel", str(state_base))
+    text = text.replace("/var/lib/shards-kernel-incident", str(evidence_base))
+    text = text.replace("/var/lib/shards-kernel/github-operator", str(live_base))
+    text = text.replace("/etc/shards-kernel/github-operator.signed.json", str(signed))
     text = text.replace("<id>", "test")
     text = text.replace("shards-kernel:shards-kernel", "65534:65534")
     text = text.replace("-u shards-kernel", "-u '#65534'")
@@ -878,7 +892,7 @@ def test_incident_runbook_snapshot_uses_explicit_filenames_from_an_unprivileged_
         "provider-journal.sqlite3",
         "github-operator.signed.json",
     ):
-        assert f"/var/lib/shards-kernel/incident-<id>/{name}" in doc
+        assert f"/var/lib/shards-kernel-incident/incident-<id>/{name}" in doc
 
     # pytest's tmp_path ancestors are 0700, which the service identity cannot
     # traverse. Use a traversable base, as /var/lib/shards-kernel is on a host.
@@ -952,6 +966,137 @@ def test_incident_runbook_snapshot_uses_explicit_filenames_from_an_unprivileged_
         _p3_privileged(["rm", "-rf", str(base)])
 
 
+def test_incident_runbook_preservation_refuses_a_reused_incident_id():
+    """Re-running the preservation block must not overwrite existing evidence."""
+    _p3_require_two_identities()
+    doc = (
+        Path(__file__).resolve().parents[1]
+        / "docs/operations/GITHUB_ISSUE_LABEL_OPERATOR.md"
+    ).read_text(encoding="utf-8")
+    block = _p3_doc_block(doc, "incident-<id>", "sqlite3", ".backup", "chmod 0400")
+    assert (
+        "sudo install -d -o root -g root -m 0700 /var/lib/shards-kernel/incident-<id>"
+        not in doc
+    )
+    assert "sudo mkdir -m 0700 /var/lib/shards-kernel-incident/incident-<id>" in block
+    assert "set -euo pipefail" in block
+
+    base = Path(tempfile.mkdtemp(prefix="shards-p3-"))
+    os.chmod(base, 0o711)
+    evidence = base / "evidence"
+    live = base / "live"
+    reconcile = base / "reconcile"
+    signed = base / "github-operator.signed.json"
+    incident = evidence / "incident-test"
+
+    live.mkdir()
+    for name in ("audit.sqlite3", "provider-journal.sqlite3"):
+        connection = sqlite3.connect(str(live / name))
+        connection.execute("CREATE TABLE evidence (v TEXT)")
+        connection.execute("INSERT INTO evidence VALUES (?)", (name,))
+        connection.commit()
+        connection.close()
+    signed.write_bytes(b"SIGNED-POLICY")
+
+    # The sandbox has no sqlite3 CLI. Provide a compatible .backup shim over
+    # the Python backup API so the documented block runs unchanged otherwise.
+    shim = base / "sqlite3"
+    shim.write_text(
+        f"#!{sys.executable}\n"
+        "import sqlite3, sys\n"
+        "src, cmd = sys.argv[1], sys.argv[2]\n"
+        "if not cmd.startswith('.backup '):\n"
+        "    raise SystemExit('unsupported sqlite3 command')\n"
+        "dst = cmd[len('.backup '):].strip().strip(\"'\")\n"
+        "s = sqlite3.connect(src)\n"
+        "d = sqlite3.connect(dst)\n"
+        "with d:\n"
+        "    s.backup(d)\n"
+        "d.close()\n"
+        "s.close()\n"
+    )
+    shim.chmod(0o755)
+
+    script = _p3_substitute_block(
+        block,
+        evidence_base=evidence,
+        live_base=live,
+        reconcile_base=reconcile,
+        signed=signed,
+    )
+    script = "\n".join(
+        line for line in script.splitlines() if "systemctl" not in line
+    )
+    script = script.replace("sudo -n sqlite3", f"sudo -n {shim}")
+
+    def _rows(path: Path) -> str:
+        code = (
+            "import sqlite3, sys; "
+            "c = sqlite3.connect(sys.argv[1]); "
+            "print(c.execute('SELECT v FROM evidence').fetchall()); "
+            "c.close()"
+        )
+        result = _p3_privileged([sys.executable, "-c", code, str(path)])
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    live_hashes = {
+        name: _p3_privileged(["sha256sum", str(live / name)]).stdout
+        for name in ("audit.sqlite3", "provider-journal.sqlite3")
+    }
+    signed_hash = _p3_privileged(["sha256sum", str(signed)]).stdout
+
+    try:
+        first = _p3_run_operator(script)
+        assert first.returncode == 0, first.stderr
+
+        assert _p3_stat(incident)[:3] == (*_ROOT, 0o700)
+        for name in (
+            "audit.sqlite3",
+            "provider-journal.sqlite3",
+            "github-operator.signed.json",
+        ):
+            assert _p3_stat(incident / name)[:3] == (*_ROOT, 0o400)
+        for name in ("audit.sqlite3", "provider-journal.sqlite3"):
+            assert _rows(incident / name) == _rows(live / name)
+        assert (
+            _p3_privileged(
+                ["cmp", str(signed), str(incident / "github-operator.signed.json")]
+            ).returncode
+            == 0
+        )
+
+        before = {
+            name: (
+                _p3_stat(incident / name),
+                _p3_privileged(["sha256sum", str(incident / name)]).stdout,
+            )
+            for name in (
+                "audit.sqlite3",
+                "provider-journal.sqlite3",
+                "github-operator.signed.json",
+            )
+        }
+        before_dir = _p3_stat(incident)
+
+        second = _p3_run_operator(script)
+        assert second.returncode != 0, "a reused incident id must fail closed"
+        assert "File exists" in second.stderr, second.stderr
+
+        assert _p3_stat(incident) == before_dir
+        for name, (stat_before, hash_before) in before.items():
+            assert _p3_stat(incident / name) == stat_before
+            assert (
+                _p3_privileged(["sha256sum", str(incident / name)]).stdout
+                == hash_before
+            )
+        for name, digest in live_hashes.items():
+            assert _p3_privileged(["sha256sum", str(live / name)]).stdout == digest
+        assert _p3_privileged(["sha256sum", str(signed)]).stdout == signed_hash
+    finally:
+        _p3_privileged(["rm", "-rf", str(base)])
+
+
 def test_incident_runbook_working_copy_stages_in_root_controlled_tree():
     """Execute the documented working-copy commands and verify the handoff."""
     _p3_require_two_identities()
@@ -978,9 +1123,11 @@ def test_incident_runbook_working_copy_stages_in_root_controlled_tree():
 
     base = Path(tempfile.mkdtemp(prefix="shards-p3-"))
     os.chmod(base, 0o711)
-    state = base / "state"
+    evidence = base / "evidence"
+    live = base / "live"
     reconcile = base / "reconcile"
-    snapshot = state / "incident-test"
+    signed = base / "signed.json"
+    snapshot = evidence / "incident-test"
     work = reconcile / "reconcile-test"
     audit = "audit.sqlite3"
     journal = "provider-journal.sqlite3"
@@ -997,7 +1144,15 @@ def test_incident_runbook_working_copy_stages_in_root_controlled_tree():
         for name in (audit, journal, signed):
             _p3_install(sources[name], snapshot / name, _ROOT, 0o400)
 
-        result = _p3_run_operator(_p3_substitute_block(block, state, reconcile))
+        result = _p3_run_operator(
+            _p3_substitute_block(
+                block,
+                evidence_base=evidence,
+                live_base=live,
+                reconcile_base=reconcile,
+                signed=signed,
+            )
+        )
         assert result.returncode == 0, result.stderr
 
         assert _p3_stat(work)[:3] == (*_SERVICE, 0o700)
@@ -1006,7 +1161,13 @@ def test_incident_runbook_working_copy_stages_in_root_controlled_tree():
 
         checksum_block = _p3_doc_block(doc, "sha256sum", "reconcile-<id>")
         checksums = _p3_run_operator(
-            _p3_substitute_block(checksum_block, state, reconcile)
+            _p3_substitute_block(
+                checksum_block,
+                evidence_base=evidence,
+                live_base=live,
+                reconcile_base=reconcile,
+                signed=signed,
+            )
         )
         assert checksums.returncode == 0, checksums.stderr
         hashes = [
@@ -1034,9 +1195,11 @@ def test_incident_runbook_working_copy_refuses_pre_existing_symlink():
 
     base = Path(tempfile.mkdtemp(prefix="shards-p3-"))
     os.chmod(base, 0o711)
-    state = base / "state"
+    evidence = base / "evidence"
+    live = base / "live"
     reconcile = base / "reconcile"
-    snapshot = state / "incident-test"
+    signed = base / "signed.json"
+    snapshot = evidence / "incident-test"
     final = reconcile / "reconcile-test"
     staging = reconcile / ".reconcile-test.staging"
     audit = "audit.sqlite3"
@@ -1063,7 +1226,15 @@ def test_incident_runbook_working_copy_refuses_pre_existing_symlink():
         created = _p3_privileged(["ln", "-s", str(sentinel), str(final)])
         assert created.returncode == 0, created.stderr
 
-        result = _p3_run_operator(_p3_substitute_block(block, state, reconcile))
+        result = _p3_run_operator(
+            _p3_substitute_block(
+                block,
+                evidence_base=evidence,
+                live_base=live,
+                reconcile_base=reconcile,
+                signed=signed,
+            )
+        )
         assert result.returncode != 0, "the recipe must refuse a pre-existing path"
         assert not staging.exists()
         assert _p3_stat(sentinel) == before_stat
