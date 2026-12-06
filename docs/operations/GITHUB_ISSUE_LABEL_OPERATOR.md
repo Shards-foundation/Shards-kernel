@@ -302,22 +302,65 @@ then reaches `chmod`/`chown`/`sha256sum` as a literal string and fails with
 permitted. Do not loosen the snapshot permissions to make a glob work.
 
 The reconciler must run as an unprivileged account, so it cannot read that
-root-only snapshot directly. Make a disposable working copy owned by the
-service account and leave the preserved snapshot untouched:
+root-only snapshot directly. Stage a disposable working copy in a fresh,
+root-controlled directory under a root-owned parent, set its metadata before
+handing it to the service account, and leave the preserved snapshot untouched.
+
+The live state directory `/var/lib/shards-kernel/github-operator` is owned by
+the service, so it is not a safe destination for privileged writes. A
+pre-existing service-controlled symlink there could redirect `cp`, `chown` or
+`chmod` to an unrelated root-owned file. The recipe below therefore uses a
+separate root-owned parent, refuses pre-existing paths, populates and sets
+metadata while the tree is still root-controlled, publishes it with one
+rename, and only then gives the directory to the service. No privileged
+pathname operation touches the service-owned tree afterwards. Run this block
+in a shell with `set -e` (or run each command separately and stop on the first
+non-zero exit):
 
 ```bash
-sudo -u shards-kernel install -d -m 0700 \
-  /var/lib/shards-kernel/github-operator/reconcile-<id>
+set -euo pipefail
+
+# Root-owned, service-traversable parent. It must not be writable by the
+# service, so a compromised service cannot substitute entries.
+sudo test ! -L /var/lib/shards-kernel-reconcile
+sudo install -d -o root -g root -m 0711 /var/lib/shards-kernel-reconcile
+
+# Fail closed on a pre-existing destination or staging path, including a
+# dangling symlink. Investigate instead of reusing either path.
+sudo test ! -e /var/lib/shards-kernel-reconcile/reconcile-<id>
+sudo test ! -L /var/lib/shards-kernel-reconcile/reconcile-<id>
+sudo test ! -e /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
+sudo test ! -L /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
+
+# Fresh root-controlled staging; the service has no access to it.
+sudo install -d -o root -g root -m 0700 \
+  /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
+
+# Copy from the root-only snapshot. Refuse a symlinked source so the copy
+# cannot be redirected.
+sudo test -f /var/lib/shards-kernel/incident-<id>/audit.sqlite3
+sudo test ! -L /var/lib/shards-kernel/incident-<id>/audit.sqlite3
+sudo test -f /var/lib/shards-kernel/incident-<id>/provider-journal.sqlite3
+sudo test ! -L /var/lib/shards-kernel/incident-<id>/provider-journal.sqlite3
 sudo cp \
   /var/lib/shards-kernel/incident-<id>/audit.sqlite3 \
   /var/lib/shards-kernel/incident-<id>/provider-journal.sqlite3 \
-  /var/lib/shards-kernel/github-operator/reconcile-<id>/
+  /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging/
+
+# Set final file metadata while the staging tree is still root-controlled.
 sudo chown shards-kernel:shards-kernel \
-  /var/lib/shards-kernel/github-operator/reconcile-<id>/audit.sqlite3 \
-  /var/lib/shards-kernel/github-operator/reconcile-<id>/provider-journal.sqlite3
+  /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging/audit.sqlite3 \
+  /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging/provider-journal.sqlite3
 sudo chmod 0600 \
-  /var/lib/shards-kernel/github-operator/reconcile-<id>/audit.sqlite3 \
-  /var/lib/shards-kernel/github-operator/reconcile-<id>/provider-journal.sqlite3
+  /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging/audit.sqlite3 \
+  /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging/provider-journal.sqlite3
+
+# Publish with one rename, then hand the directory to the service last.
+sudo mv \
+  /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging \
+  /var/lib/shards-kernel-reconcile/reconcile-<id>
+sudo chown shards-kernel:shards-kernel \
+  /var/lib/shards-kernel-reconcile/reconcile-<id>
 ```
 
 Confirm the working copy is byte-identical to the preserved snapshot before
@@ -328,8 +371,8 @@ sudo sha256sum \
   /var/lib/shards-kernel/incident-<id>/audit.sqlite3 \
   /var/lib/shards-kernel/incident-<id>/provider-journal.sqlite3
 sudo -u shards-kernel sha256sum \
-  /var/lib/shards-kernel/github-operator/reconcile-<id>/audit.sqlite3 \
-  /var/lib/shards-kernel/github-operator/reconcile-<id>/provider-journal.sqlite3
+  /var/lib/shards-kernel-reconcile/reconcile-<id>/audit.sqlite3 \
+  /var/lib/shards-kernel-reconcile/reconcile-<id>/provider-journal.sqlite3
 ```
 
 The working directory is writable by the service account so SQLite can create
@@ -354,8 +397,8 @@ against the working copy:
 ```bash
 sudo -u shards-kernel /opt/shards-kernel/.venv/bin/python \
   /opt/shards-kernel/scripts/ops/reconcile_provider_effects.py \
-  --audit-db /var/lib/shards-kernel/github-operator/reconcile-<id>/audit.sqlite3 \
-  --journal-db /var/lib/shards-kernel/github-operator/reconcile-<id>/provider-journal.sqlite3
+  --audit-db /var/lib/shards-kernel-reconcile/reconcile-<id>/audit.sqlite3 \
+  --journal-db /var/lib/shards-kernel-reconcile/reconcile-<id>/provider-journal.sqlite3
 ```
 
 It opens both files with `mode=ro` and `PRAGMA query_only`, verifies the audit

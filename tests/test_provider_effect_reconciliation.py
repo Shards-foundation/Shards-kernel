@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import runpy
 import shutil
 import sqlite3
@@ -693,7 +694,11 @@ def test_incident_runbook_uses_a_readable_working_copy_and_honest_exit_code():
         "sudo install -d -o root -g root -m 0700 /var/lib/shards-kernel/incident-<id>"
         in doc
     )
-    assert "sudo -u shards-kernel install -d -m 0700" in doc
+    assert "sudo -u shards-kernel install -d -m 0700" not in doc
+    assert (
+        "sudo install -d -o root -g root -m 0711 /var/lib/shards-kernel-reconcile"
+        in doc
+    )
     assert "reconcile-<id>" in doc
 
     reconcile_section = doc.split("### 4. Correlate journal and audit, read-only", 1)[1]
@@ -701,6 +706,7 @@ def test_incident_runbook_uses_a_readable_working_copy_and_honest_exit_code():
     assert "sudo -u shards-kernel /opt/shards-kernel/.venv/bin/python" in reconcile_command
     assert "/var/lib/shards-kernel/incident-<id>/audit.sqlite3" not in reconcile_command
     assert "reconcile-<id>/audit.sqlite3" in reconcile_command
+    assert "/var/lib/shards-kernel-reconcile/reconcile-<id>/audit.sqlite3" in reconcile_command
 
     assert "still exits `2` for the snapshot" in doc
     assert "there is no per-record exit code" in doc
@@ -811,7 +817,7 @@ def _p3_install(src: Path, dst: Path, owner: tuple[int, int], mode: int) -> None
 
 def _p3_make_dir(path: Path, owner: tuple[int, int], mode: int) -> None:
     if os.geteuid() == 0:
-        path.mkdir()
+        path.mkdir(parents=True)
         os.chown(path, *owner)
         os.chmod(path, mode)
         return
@@ -821,13 +827,44 @@ def _p3_make_dir(path: Path, owner: tuple[int, int], mode: int) -> None:
     assert result.returncode == 0, result.stderr
 
 
-def test_incident_runbook_permissions_work_from_an_unprivileged_sudo_shell():
-    """Execute the preserved-snapshot/working-copy handoff with real identities.
+def _p3_doc_block(doc: str, *markers: str) -> str:
+    for block in re.findall(r"```bash\n(.*?)```", doc, re.S):
+        if all(marker in block for marker in markers):
+            return block
+    raise AssertionError(f"documented block not found: {markers}")
 
-    The invoking shell is a different, unprivileged identity from both the
-    root-only snapshot and the service-owned working copy. This is the state
-    that made the old glob operands fail: the shell cannot enumerate either
-    0700 directory, so it passes the pattern literally to the elevated command.
+
+def _p3_substitute_block(block: str, state_base: Path, reconcile_base: Path) -> str:
+    text = block.replace("/var/lib/shards-kernel-reconcile", str(reconcile_base))
+    text = text.replace("/var/lib/shards-kernel", str(state_base))
+    text = text.replace("<id>", "test")
+    text = text.replace("shards-kernel:shards-kernel", "65534:65534")
+    text = text.replace("-u shards-kernel", "-u '#65534'")
+    return text.replace("sudo ", "sudo -n ")
+
+
+def _p3_run_operator(script: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "LC_ALL": "C"},
+    )
+
+
+def _p3_stat(path: Path) -> tuple[int, int, int, int, int, int]:
+    result = _p3_privileged(["stat", "-c", "%u %g %a %i %s %Y", str(path)])
+    assert result.returncode == 0, result.stderr
+    uid, gid, mode, inode, size, mtime = result.stdout.split()
+    return int(uid), int(gid), int(mode, 8), int(inode), int(size), int(mtime)
+
+
+def test_incident_runbook_snapshot_uses_explicit_filenames_from_an_unprivileged_shell():
+    """The preserved-snapshot commands must not rely on unprivileged globs.
+
+    The invoking shell is a different, unprivileged identity from the
+    root-only snapshot, so it cannot enumerate the 0700 directory. A glob
+    reaches the elevated command literally and fails with ENOENT.
     """
     _p3_require_two_identities()
     doc = (
@@ -836,23 +873,27 @@ def test_incident_runbook_permissions_work_from_an_unprivileged_sudo_shell():
     ).read_text(encoding="utf-8")
     assert "incident-<id>/*" not in doc
     assert "reconcile-<id>/*" not in doc
-    for name in ("audit.sqlite3", "provider-journal.sqlite3", "github-operator.signed.json"):
+    for name in (
+        "audit.sqlite3",
+        "provider-journal.sqlite3",
+        "github-operator.signed.json",
+    ):
         assert f"/var/lib/shards-kernel/incident-<id>/{name}" in doc
-    for name in ("audit.sqlite3", "provider-journal.sqlite3"):
-        assert f"/var/lib/shards-kernel/github-operator/reconcile-<id>/{name}" in doc
 
     # pytest's tmp_path ancestors are 0700, which the service identity cannot
     # traverse. Use a traversable base, as /var/lib/shards-kernel is on a host.
     base = Path(tempfile.mkdtemp(prefix="shards-p3-"))
     os.chmod(base, 0o711)
     snapshot = base / "incident-test"
-    work = base / "reconcile-test"
     audit = "audit.sqlite3"
     journal = "provider-journal.sqlite3"
     signed = "github-operator.signed.json"
-    snapshot_files = [str(snapshot / audit), str(snapshot / journal), str(snapshot / signed)]
+    snapshot_files = [
+        str(snapshot / audit),
+        str(snapshot / journal),
+        str(snapshot / signed),
+    ]
     snapshot_sqlite = [str(snapshot / audit), str(snapshot / journal)]
-    work_files = [str(work / audit), str(work / journal)]
 
     sources = {}
     for name in (audit, journal, signed):
@@ -864,18 +905,10 @@ def test_incident_runbook_permissions_work_from_an_unprivileged_sudo_shell():
         _p3_make_dir(snapshot, _ROOT, 0o700)
         for name in (audit, journal, signed):
             _p3_install(sources[name], snapshot / name, _ROOT, 0o400)
-        _p3_make_dir(work, _SERVICE, 0o700)
-        for name in (audit, journal):
-            _p3_install(snapshot / name, work / name, _ROOT, 0o400)
 
-        # The documented commands elevate to root, except the final
-        # service-owned checksum, which runs as the service account.
         glob_cases = [
             (_ROOT, ["chmod", "0400"], f"{snapshot}/*"),
-            (_ROOT, ["chown", "65534:65534"], f"{work}/*.sqlite3"),
-            (_ROOT, ["chmod", "0600"], f"{work}/*.sqlite3"),
             (_ROOT, ["sha256sum"], f"{snapshot}/*.sqlite3"),
-            (_SERVICE, ["sha256sum"], f"{work}/*.sqlite3"),
         ]
 
         # The invoking shell cannot expand the pattern, so the literal operand
@@ -892,31 +925,19 @@ def test_incident_runbook_permissions_work_from_an_unprivileged_sudo_shell():
         # Where a real unprivileged sudo caller exists, run the exact
         # documented command through that caller shell as well.
         if os.geteuid() != 0:
-            for identity, prefix, operand in glob_cases:
+            for _identity, prefix, operand in glob_cases:
                 command = " ".join([*prefix, operand])
-                if identity == _ROOT:
-                    script = f"sudo -n env LC_ALL=C {command}"
-                else:
-                    script = f"sudo -n -u '#{identity[0]}' env LC_ALL=C {command}"
+                script = f"sudo -n env LC_ALL=C {command}"
                 result = _p3_shell_as_operator(script)
                 assert result.returncode != 0, script
                 assert "No such file or directory" in (
                     result.stderr + result.stdout
                 ), (script, result.stderr)
 
-        # The documented explicit-filename form succeeds.
         assert _p3_privileged(["chmod", "0400", *snapshot_files]).returncode == 0
-        assert (
-            _p3_privileged(["chown", "65534:65534", *work_files]).returncode == 0
-        )
-        assert _p3_privileged(["chmod", "0600", *work_files]).returncode == 0
-        snapshot_hashes = _p3_privileged(["sha256sum", *snapshot_sqlite])
-        work_hashes = _p3_as(_SERVICE[0], _SERVICE[1], ["sha256sum", *work_files])
-        assert snapshot_hashes.returncode == 0, snapshot_hashes.stderr
-        assert work_hashes.returncode == 0, work_hashes.stderr
-        assert [
-            line.split()[0] for line in snapshot_hashes.stdout.splitlines()
-        ] == [line.split()[0] for line in work_hashes.stdout.splitlines()]
+        hashes = _p3_privileged(["sha256sum", *snapshot_sqlite])
+        assert hashes.returncode == 0, hashes.stderr
+        assert len(hashes.stdout.splitlines()) == 2
 
         def _owner_and_mode(path: Path) -> tuple[int, int, int]:
             result = _p3_privileged(["stat", "-c", "%u %g %a", str(path)])
@@ -927,9 +948,146 @@ def test_incident_runbook_permissions_work_from_an_unprivileged_sudo_shell():
         assert _owner_and_mode(snapshot) == (*_ROOT, 0o700)
         for name in (audit, journal, signed):
             assert _owner_and_mode(snapshot / name) == (*_ROOT, 0o400)
-        assert _owner_and_mode(work) == (*_SERVICE, 0o700)
+    finally:
+        _p3_privileged(["rm", "-rf", str(base)])
+
+
+def test_incident_runbook_working_copy_stages_in_root_controlled_tree():
+    """Execute the documented working-copy commands and verify the handoff."""
+    _p3_require_two_identities()
+    doc = (
+        Path(__file__).resolve().parents[1]
+        / "docs/operations/GITHUB_ISSUE_LABEL_OPERATOR.md"
+    ).read_text(encoding="utf-8")
+
+    assert "/var/lib/shards-kernel/github-operator/reconcile-<id>" not in doc
+    block = _p3_doc_block(doc, "reconcile-<id>", "install -d", "sudo cp", "sudo mv")
+    for required in (
+        "set -euo pipefail",
+        "sudo test ! -L /var/lib/shards-kernel-reconcile",
+        "sudo install -d -o root -g root -m 0711 /var/lib/shards-kernel-reconcile",
+        "sudo test ! -e /var/lib/shards-kernel-reconcile/reconcile-<id>",
+        "sudo test ! -L /var/lib/shards-kernel-reconcile/reconcile-<id>",
+        "sudo test ! -e /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging",
+        "sudo test ! -L /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging",
+        "sudo install -d -o root -g root -m 0700",
+        ".reconcile-<id>.staging",
+        "sudo mv",
+    ):
+        assert required in block, required
+
+    base = Path(tempfile.mkdtemp(prefix="shards-p3-"))
+    os.chmod(base, 0o711)
+    state = base / "state"
+    reconcile = base / "reconcile"
+    snapshot = state / "incident-test"
+    work = reconcile / "reconcile-test"
+    audit = "audit.sqlite3"
+    journal = "provider-journal.sqlite3"
+    signed = "github-operator.signed.json"
+
+    sources = {}
+    for name in (audit, journal, signed):
+        source = base / f"source-{name}"
+        source.write_bytes(f"payload:{name}".encode())
+        sources[name] = source
+
+    try:
+        _p3_make_dir(snapshot, _ROOT, 0o700)
+        for name in (audit, journal, signed):
+            _p3_install(sources[name], snapshot / name, _ROOT, 0o400)
+
+        result = _p3_run_operator(_p3_substitute_block(block, state, reconcile))
+        assert result.returncode == 0, result.stderr
+
+        assert _p3_stat(work)[:3] == (*_SERVICE, 0o700)
         for name in (audit, journal):
-            assert _owner_and_mode(work / name) == (*_SERVICE, 0o600)
+            assert _p3_stat(work / name)[:3] == (*_SERVICE, 0o600)
+
+        checksum_block = _p3_doc_block(doc, "sha256sum", "reconcile-<id>")
+        checksums = _p3_run_operator(
+            _p3_substitute_block(checksum_block, state, reconcile)
+        )
+        assert checksums.returncode == 0, checksums.stderr
+        hashes = [
+            line.split()[0] for line in checksums.stdout.splitlines() if line.strip()
+        ]
+        assert len(hashes) == 4, checksums.stdout
+        assert hashes[:2] == hashes[2:]
+    finally:
+        _p3_privileged(["rm", "-rf", str(base)])
+
+
+def test_incident_runbook_working_copy_refuses_pre_existing_symlink():
+    """The documented recipe must refuse a pre-existing unsafe destination.
+
+    The old cp-into-service-owned-directory form is exercised as a control to
+    show that a service-planted symlink changes a root-owned sentinel; the new
+    recipe refuses the path before any copy and leaves the sentinel unchanged.
+    """
+    _p3_require_two_identities()
+    doc = (
+        Path(__file__).resolve().parents[1]
+        / "docs/operations/GITHUB_ISSUE_LABEL_OPERATOR.md"
+    ).read_text(encoding="utf-8")
+    block = _p3_doc_block(doc, "reconcile-<id>", "install -d", "sudo cp", "sudo mv")
+
+    base = Path(tempfile.mkdtemp(prefix="shards-p3-"))
+    os.chmod(base, 0o711)
+    state = base / "state"
+    reconcile = base / "reconcile"
+    snapshot = state / "incident-test"
+    final = reconcile / "reconcile-test"
+    staging = reconcile / ".reconcile-test.staging"
+    audit = "audit.sqlite3"
+    journal = "provider-journal.sqlite3"
+
+    sentinel = base / "sentinel"
+    sentinel.write_bytes(b"SENTINEL-ORIGINAL")
+    _p3_privileged(["chown", "0:0", str(sentinel)])
+    _p3_privileged(["chmod", "0600", str(sentinel)])
+    before_stat = _p3_stat(sentinel)
+    before_content = _p3_privileged(["cat", str(sentinel)]).stdout
+
+    try:
+        _p3_make_dir(snapshot, _ROOT, 0o700)
+        for name in (audit, journal):
+            source = base / f"source-{name}"
+            source.write_bytes(f"payload:{name}".encode())
+            _p3_install(source, snapshot / name, _ROOT, 0o400)
+        _p3_make_dir(reconcile, _ROOT, 0o711)
+
+        # Model an unsafe pre-existing destination. The service cannot write
+        # the root-owned parent, so root creates the symlink; the point is
+        # that the documented checks must refuse it before any copy.
+        created = _p3_privileged(["ln", "-s", str(sentinel), str(final)])
+        assert created.returncode == 0, created.stderr
+
+        result = _p3_run_operator(_p3_substitute_block(block, state, reconcile))
+        assert result.returncode != 0, "the recipe must refuse a pre-existing path"
+        assert not staging.exists()
+        assert _p3_stat(sentinel) == before_stat
+        assert _p3_privileged(["cat", str(sentinel)]).stdout == before_content
+
+        # Control: the old cp-into-service-owned-directory form follows the
+        # symlink and changes a disposable root-owned sentinel.
+        old_sentinel = base / "old-sentinel"
+        old_sentinel.write_bytes(b"OLD-SENTINEL")
+        _p3_privileged(["chown", "0:0", str(old_sentinel)])
+        _p3_privileged(["chmod", "0600", str(old_sentinel)])
+        vulnerable = base / "vulnerable"
+        _p3_make_dir(vulnerable, _SERVICE, 0o700)
+        linked = _p3_as(
+            _SERVICE[0],
+            _SERVICE[1],
+            ["ln", "-s", str(old_sentinel), str(vulnerable / audit)],
+        )
+        assert linked.returncode == 0, linked.stderr
+        copied = _p3_privileged(
+            ["cp", str(snapshot / audit), str(vulnerable) + "/"]
+        )
+        assert copied.returncode == 0, copied.stderr
+        assert _p3_privileged(["cat", str(old_sentinel)]).stdout != "OLD-SENTINEL"
     finally:
         _p3_privileged(["rm", "-rf", str(base)])
 
