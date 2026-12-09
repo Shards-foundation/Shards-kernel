@@ -14,7 +14,7 @@ We love your input! We want to make contributing to this project as easy and tra
 Install the development dependencies, then run:
 
 ```bash
-python -m pip install -e ".[dev]"
+python -m pip install -e ".[dev,crypto,mcp,pqc]"
 ruff check .
 pytest --cov=shards_kernel --cov=implementations --cov-branch --cov-report=term-missing --cov-report=xml --cov-report=json:coverage.json --cov-fail-under=90
 python scripts/ci/check_governance_coverage.py coverage.json
