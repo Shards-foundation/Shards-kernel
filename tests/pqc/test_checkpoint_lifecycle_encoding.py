@@ -1,11 +1,15 @@
 import sqlite3
 import unittest
-
 from contextlib import closing
+
+from shards_kernel.distributed.pqc.checkpoint_anchor import AnchorError
 
 from . import test_checkpoint_lifecycle_rotation as fixtures
 
-from shards_kernel.distributed.pqc.checkpoint_anchor import AnchorError
+ENCODING_PRAGMAS = {
+    "UTF-16le": "PRAGMA encoding='UTF-16le'",
+    "UTF-16be": "PRAGMA encoding='UTF-16be'",
+}
 
 
 class EncodingTests(unittest.TestCase):
@@ -23,9 +27,7 @@ class EncodingTests(unittest.TestCase):
             dump = "\n".join(source.iterdump())
 
         with closing(sqlite3.connect(target)) as conn:
-            conn.execute(
-                f"PRAGMA encoding='{encoding}'"
-            )
+            conn.execute(ENCODING_PRAGMAS[encoding])
             conn.executescript(dump)
 
             self.assertEqual(
@@ -102,13 +104,15 @@ class EncodingTests(unittest.TestCase):
             sqlite3.connect(self.t.t.path)
         ) as conn:
             with conn:
-                for table, limit in (
-                    ("checkpoints", 16384),
-                    ("lifecycle_policy", 262144),
+                for select_sql, update_sql, limit in (
+                    ("SELECT envelope FROM checkpoints", "UPDATE checkpoints SET envelope=?", 16384),
+                    (
+                        "SELECT envelope FROM lifecycle_policy",
+                        "UPDATE lifecycle_policy SET envelope=?",
+                        262144,
+                    ),
                 ):
-                    raw = conn.execute(
-                        f"SELECT envelope FROM {table}"
-                    ).fetchone()[0]
+                    raw = conn.execute(select_sql).fetchone()[0]
 
                     size = len(raw.encode("utf-8"))
 
@@ -116,10 +120,7 @@ class EncodingTests(unittest.TestCase):
 
                     padded = raw + " " * (limit - size)
 
-                    conn.execute(
-                        f"UPDATE {table} SET envelope=?",
-                        (padded,),
-                    )
+                    conn.execute(update_sql, (padded,))
 
         # Whitespace does not alter canonical signatures
         # or the canonical checkpoint link digest.

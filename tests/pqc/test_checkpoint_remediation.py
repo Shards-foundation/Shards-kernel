@@ -1,11 +1,12 @@
-import unittest
-import json
 import base64
+import json
+import unittest
+
 import rfc8785
 
-from . import test_checkpoint_continuity as fixtures
-
 from shards_kernel.distributed.pqc.checkpoint_v3 import DOMAIN, verify_checkpoint
+
+from . import test_checkpoint_continuity as fixtures
 
 
 class RemediationTests(unittest.TestCase):

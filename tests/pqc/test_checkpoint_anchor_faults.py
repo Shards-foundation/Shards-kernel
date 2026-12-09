@@ -1,16 +1,15 @@
 import json
+import multiprocessing
 import os
 import sqlite3
-import multiprocessing
 import threading
 import unittest
-
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
-from . import test_checkpoint_anchor as fixtures
-
 from shards_kernel.distributed.pqc.checkpoint_anchor import AnchorError
+
+from . import test_checkpoint_anchor as fixtures
 
 
 class AnchorFaultTests(unittest.TestCase):

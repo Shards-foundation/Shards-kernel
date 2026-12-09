@@ -4,24 +4,22 @@ SQLite models an independently administered trust domain.
 It does not protect itself against whole-store rollback.
 """
 
+import codecs
 import os
 import re
 import sqlite3
-import codecs
-
-from .checkpoint_v3 import MAX_ENVELOPE_BYTES
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from .checkpoint_authority import CheckpointAuthorityError
 from .checkpoint_link import verify_and_link
 from .checkpoint_v3 import (
-    CheckpointValidationError,
+    MAX_ENVELOPE_BYTES,
     CheckpointSignatureError,
+    CheckpointValidationError,
     TrustConfigurationError,
 )
-from .checkpoint_authority import CheckpointAuthorityError
-
 
 MAX_HISTORY = 1024
 

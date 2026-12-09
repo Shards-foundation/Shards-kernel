@@ -1,21 +1,21 @@
-import unittest
-import json
 import base64
+import json
 import subprocess
 import sys
+import unittest
+
 import rfc8785
 
-from . import test_checkpoint_continuity as fixtures
-
+from shards_kernel.distributed.pqc.checkpoint_authority import verify_authority_checkpoint
 from shards_kernel.distributed.pqc.checkpoint_v3 import (
-    verify_checkpoint,
-    CheckpointValidationError,
-    CheckpointSignatureError,
     CheckpointAuthorityError,
+    CheckpointSignatureError,
+    CheckpointValidationError,
     TrustConfigurationError,
+    verify_checkpoint,
 )
 
-from shards_kernel.distributed.pqc.checkpoint_authority import verify_authority_checkpoint
+from . import test_checkpoint_continuity as fixtures
 
 
 class ExtendedTests(unittest.TestCase):
@@ -206,6 +206,11 @@ class ExtendedTests(unittest.TestCase):
         )
 
     def test_missing_dependencies_fail_closed(self):
+        probe = """\
+import sys
+sys.modules[sys.argv[1]] = None
+import shards_kernel.distributed.pqc.checkpoint_link
+"""
         for module in (
             "rfc8785",
             "cryptography.hazmat.primitives.asymmetric.mldsa",
@@ -214,9 +219,7 @@ class ExtendedTests(unittest.TestCase):
                 result = subprocess.run(
                     [
                         sys.executable, "-B", "-c",
-                        "import sys; "
-                        "sys.modules[sys.argv[1]] = None; "
-                        "import shards_kernel.distributed.pqc.checkpoint_link",
+                        probe,
                         module,
                     ],
                     capture_output=True,

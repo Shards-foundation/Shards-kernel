@@ -5,14 +5,14 @@ import unittest
 
 import rfc8785
 
-from . import test_checkpoint_lifecycle as fixtures
-
-from shards_kernel.distributed.pqc.checkpoint_v3 import DOMAIN
-from shards_kernel.distributed.pqc.checkpoint_link import verify_and_link
 from shards_kernel.distributed.pqc.checkpoint_lifecycle import LifecycleError
 from shards_kernel.distributed.pqc.checkpoint_lifecycle_verify import (
     verify_lifecycle_checkpoint,
 )
+from shards_kernel.distributed.pqc.checkpoint_link import verify_and_link
+from shards_kernel.distributed.pqc.checkpoint_v3 import DOMAIN
+
+from . import test_checkpoint_lifecycle as fixtures
 
 
 class LifecycleCheckpointTests(unittest.TestCase):

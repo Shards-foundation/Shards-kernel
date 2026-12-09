@@ -1,18 +1,18 @@
-import unittest
-import json
-import hashlib
 import base64
+import hashlib
+import json
+import unittest
+
 import rfc8785
-
-from shards_kernel.distributed.pqc.checkpoint_v3 import DOMAIN
-from shards_kernel.distributed.pqc.checkpoint_authority import verify_authority_checkpoint
-
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
 )
 from cryptography.hazmat.primitives.asymmetric.mldsa import (
     MLDSA65PrivateKey,
 )
+
+from shards_kernel.distributed.pqc.checkpoint_authority import verify_authority_checkpoint
+from shards_kernel.distributed.pqc.checkpoint_v3 import DOMAIN
 
 
 class ContinuityTests(unittest.TestCase):

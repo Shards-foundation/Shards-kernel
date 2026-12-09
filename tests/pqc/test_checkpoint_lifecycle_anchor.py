@@ -4,17 +4,23 @@ import json
 import sqlite3
 import tempfile
 import unittest
-
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 import rfc8785
 
+from shards_kernel.distributed.pqc import checkpoint_lifecycle_anchor
+from shards_kernel.distributed.pqc.checkpoint_anchor import (
+    AnchorAuthorityError,
+    AnchorConfigurationError,
+    AnchorError,
+    AnchorHead,
+)
+from shards_kernel.distributed.pqc.checkpoint_lifecycle_anchor import LifecycleAnchor
+
 from . import test_checkpoint_lifecycle as policies
 from . import test_checkpoint_lifecycle_verify as fixtures
-
-from shards_kernel.distributed.pqc.checkpoint_anchor import AnchorError
-from shards_kernel.distributed.pqc.checkpoint_lifecycle_anchor import LifecycleAnchor
 
 
 class LifecycleAnchorTests(unittest.TestCase):
@@ -103,6 +109,51 @@ class LifecycleAnchorTests(unittest.TestCase):
 
         self.assertEqual(anchor.head().sequence, 99)
         self.assertEqual(anchor.head().digest, self.pin)
+
+    def test_invalid_governance_configuration_precedes_store_creation(self):
+        raw = self.signed_policy(self.policy)
+        for trust, pin, message in (
+            (tuple(self.f.t.trust.items()), policies.digest(self.policy), "Invalid governance trust container"),
+            (self.f.t.trust, "sha384:" + "f" * 96, "Invalid lifecycle policy"),
+        ):
+            with (
+                self.subTest(message=message),
+                self.assertRaisesRegex(AnchorConfigurationError, message),
+            ):
+                LifecycleAnchor(
+                    self.path, policy_raw=raw, governance_pair=trust,
+                    environment="pqc-test", expected_policy_digest=pin, bootstrap_digest=self.pin,
+                )
+            self.assertFalse(self.path.exists())
+
+    def test_bootstrap_refuses_conflicting_external_watermark(self):
+        anchor = LifecycleAnchor(
+            self.path, policy_raw=self.signed_policy(self.policy), governance_pair=self.f.t.trust,
+            environment="pqc-test", expected_policy_digest=policies.digest(self.policy),
+            bootstrap_digest=self.pin, trusted_watermark=AnchorHead(99, "b" * 64, self.pin),
+        )
+        with self.assertRaisesRegex(AnchorError, "Bootstrap conflicts with trusted watermark"):
+            self.bootstrap(anchor)
+        self.assertFalse(self.path.exists())
+
+    def test_bootstrap_distinguishes_invalid_and_mismatched_primary_roots(self):
+        anchor = self.anchor()
+        for root, error in ((None, AnchorConfigurationError), ("b" * 64, AnchorAuthorityError)):
+            with self.subTest(root=root), self.assertRaises(error):
+                anchor.bootstrap(
+                    self.raw, expected_sequence=99, expected_root=root,
+                    expected_previous_digest=self.f.previous,
+                )
+            self.assertFalse(self.path.exists())
+
+    def test_unexpected_backend_error_prevents_bootstrap(self):
+        anchor = self.anchor()
+        failure = ValueError("backend unavailable")
+        with patch.object(checkpoint_lifecycle_anchor, "verify_and_link", side_effect=failure):
+            with self.assertRaisesRegex(AnchorError, "Unexpected verifier value error") as raised:
+                self.bootstrap(anchor)
+        self.assertIs(raised.exception.__cause__, failure)
+        self.assertFalse(self.path.exists())
 
     def test_history_spans_rotated_keys(self):
         anchor = self.bootstrap()

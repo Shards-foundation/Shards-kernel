@@ -3,12 +3,8 @@ import multiprocessing as mp
 import os
 import sqlite3
 import unittest
-
 from contextlib import closing
 from unittest.mock import patch
-
-from . import test_checkpoint_lifecycle as policies
-from . import test_checkpoint_lifecycle_rotation as fixtures
 
 from shards_kernel.distributed.pqc.checkpoint_anchor import AnchorError
 from shards_kernel.distributed.pqc.checkpoint_lifecycle import (
@@ -18,6 +14,9 @@ from shards_kernel.distributed.pqc.checkpoint_lifecycle import (
 from shards_kernel.distributed.pqc.checkpoint_lifecycle_rotation import (
     RotatingLifecycleAnchor,
 )
+
+from . import test_checkpoint_lifecycle as policies
+from . import test_checkpoint_lifecycle_rotation as fixtures
 
 
 class LifecycleAdversarialTests(unittest.TestCase):

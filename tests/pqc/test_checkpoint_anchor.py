@@ -2,11 +2,13 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+from shards_kernel.distributed.pqc import checkpoint_anchor
+from shards_kernel.distributed.pqc.checkpoint_anchor import AnchorError, AuthorityAnchor
+from shards_kernel.distributed.pqc.checkpoint_link import verify_and_link
 
 from . import test_checkpoint_continuity as fixtures
-
-from shards_kernel.distributed.pqc.checkpoint_link import verify_and_link
-from shards_kernel.distributed.pqc.checkpoint_anchor import AuthorityAnchor, AnchorError
 
 
 class AuthorityAnchorTests(unittest.TestCase):
@@ -80,6 +82,43 @@ class AuthorityAnchorTests(unittest.TestCase):
         self.assertEqual(head.sequence, 42)
         self.assertEqual(head.root, "a" * 64)
         self.assertEqual(head.digest, self.pin)
+
+    def test_history_limit_at_capacity_and_on_reopen(self):
+        anchor = self.bootstrap()
+        initial = anchor.head()
+        with patch.object(checkpoint_anchor, "MAX_HISTORY", 1):
+            with self.assertRaisesRegex(AnchorError, "history limit reached"):
+                self.advance(anchor)
+            self.assertEqual(self.anchor().head(), initial)
+
+        committed = self.advance(anchor)
+        with patch.object(checkpoint_anchor, "MAX_HISTORY", 1):
+            with self.assertRaisesRegex(AnchorError, "history limit exceeded"):
+                self.anchor().head()
+        self.assertEqual(self.anchor().head(), committed)
+
+    def test_primary_sequence_and_root_have_exact_types(self):
+        anchor = self.bootstrap()
+        for sequence, root, message in (
+            (True, "a" * 64, "Invalid primary sequence"),
+            (42, b"a" * 64, "Primary root mismatch"),
+            (42, "b" * 64, "Primary root mismatch"),
+        ):
+            with (
+                self.subTest(sequence=sequence, root=root),
+                self.assertRaisesRegex(AnchorError, message),
+            ):
+                anchor.verify_primary(sequence=sequence, root=root)
+
+    def test_backend_value_error_preserves_the_committed_head(self):
+        anchor = self.bootstrap()
+        initial = anchor.head()
+        failure = ValueError("backend unavailable")
+        with patch.object(checkpoint_anchor, "verify_and_link", side_effect=failure):
+            with self.assertRaisesRegex(AnchorError, "Unexpected verifier value error") as raised:
+                self.advance(anchor)
+        self.assertIs(raised.exception.__cause__, failure)
+        self.assertEqual(self.anchor().head(), initial)
 
     def test_incorrect_bootstrap_pin_rejected(self):
         anchor = self.anchor("sha384:" + "f" * 96)

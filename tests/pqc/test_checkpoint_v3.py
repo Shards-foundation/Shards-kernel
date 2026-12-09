@@ -1,15 +1,16 @@
-import unittest
-import json
-import hashlib
 import base64
-import rfc8785
+import hashlib
+import json
+import unittest
 
+import rfc8785
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
 )
 from cryptography.hazmat.primitives.asymmetric.mldsa import (
     MLDSA65PrivateKey,
 )
+
 from shards_kernel.distributed.pqc.checkpoint_v3 import verify_checkpoint
 
 

@@ -1,18 +1,17 @@
 import io
 import sqlite3
 import unittest
-
 from contextlib import closing
 from unittest.mock import patch
 
 from shards_kernel.distributed.pqc import checkpoint_lifecycle_anchor as lifecycle_anchor
-from . import test_checkpoint_lifecycle_encoding as fixtures
-from . import test_checkpoint_lifecycle as policies
-
 from shards_kernel.distributed.pqc.checkpoint_anchor import (
     AnchorError,
     _check_utf16_envelopes,
 )
+
+from . import test_checkpoint_lifecycle as policies
+from . import test_checkpoint_lifecycle_encoding as fixtures
 
 
 class CardinalityTests(unittest.TestCase):
@@ -90,9 +89,7 @@ class DecoderBoundaryTests(unittest.TestCase):
                 with closing(
                     sqlite3.connect(":memory:")
                 ) as conn:
-                    conn.execute(
-                        f"PRAGMA encoding='{encoding}'"
-                    )
+                    conn.execute(fixtures.ENCODING_PRAGMAS[encoding])
                     conn.execute(
                         "CREATE TABLE checkpoints "
                         "(envelope TEXT)"

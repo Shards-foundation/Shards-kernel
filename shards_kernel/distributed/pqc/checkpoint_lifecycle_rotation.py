@@ -3,19 +3,16 @@
 from dataclasses import dataclass
 
 from .checkpoint_anchor import (
-    AuthorityAnchor,
-    AnchorHead,
-    AnchorError,
     AnchorAuthorityError,
+    AnchorError,
+    AnchorHead,
+    AuthorityAnchor,
 )
-
 from .checkpoint_lifecycle import LifecycleError
-
+from .checkpoint_lifecycle_anchor import LifecycleAnchor
 from .checkpoint_lifecycle_transition import (
     verify_policy_transition,
 )
-
-from .checkpoint_lifecycle_anchor import LifecycleAnchor
 
 
 @dataclass(frozen=True, slots=True)

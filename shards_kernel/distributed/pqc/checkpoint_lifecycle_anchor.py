@@ -6,33 +6,29 @@ Policy replacement is deliberately not supported here.
 import os
 
 from .checkpoint_anchor import (
-    AuthorityAnchor,
-    AnchorHead,
-    AnchorError,
-    AnchorConfigurationError,
-    AnchorAuthorityError,
-    AnchorValidationError,
-    AnchorSignatureError,
     CHECKPOINT_SCHEMA,
-    _storage_encoding,
+    AnchorAuthorityError,
+    AnchorConfigurationError,
+    AnchorError,
+    AnchorHead,
+    AnchorSignatureError,
+    AnchorValidationError,
+    AuthorityAnchor,
     _check_utf16_envelopes,
+    _storage_encoding,
 )
-
-from .checkpoint_v3 import (
-    TrustConfigurationError,
-    CheckpointValidationError,
-    CheckpointSignatureError,
-    CheckpointAuthorityError,
-)
-
 from .checkpoint_lifecycle import (
     MAX_POLICY_BYTES,
     LifecycleError,
     verify_lifecycle_policy,
 )
-
 from .checkpoint_link import verify_and_link
-
+from .checkpoint_v3 import (
+    CheckpointAuthorityError,
+    CheckpointSignatureError,
+    CheckpointValidationError,
+    TrustConfigurationError,
+)
 
 POLICY_SCHEMA = """
 CREATE TABLE lifecycle_policy (

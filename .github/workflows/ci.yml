@@ -31,7 +31,7 @@ jobs:
       - name: Install type-check dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev,crypto,mcp]" "mypy==2.4.1"
+          python -m pip install -e ".[dev,crypto,mcp,pqc]" "mypy==2.4.1"
 
       - name: Run mypy with repository mypy.ini (non-blocking)
         id: mypy
@@ -325,7 +325,11 @@ jobs:
           PY
           "$wheel_venv/bin/python" -m pip install "$wheel[crypto,mcp,pqc]"
           "$wheel_venv/bin/python" -m pip check
-          "$wheel_venv/bin/python" -I -m unittest discover -s "$GITHUB_WORKSPACE/tests/pqc" -t "$GITHUB_WORKSPACE/tests"
+          sdist_dir="$RUNNER_TEMP/shards-pqc-sdist"
+          mkdir "$sdist_dir"
+          tar -xzf "$GITHUB_WORKSPACE"/dist/*.tar.gz -C "$sdist_dir" --strip-components=1 --wildcards '*/tests/*.py'
+          diff -r --exclude=__pycache__ "$GITHUB_WORKSPACE/tests/pqc" "$sdist_dir/tests/pqc"
+          "$wheel_venv/bin/python" -I -m unittest discover -s "$sdist_dir/tests/pqc" -t "$sdist_dir/tests"
           "$wheel_venv/bin/python" -c "import shards_kernel; from shards_kernel.api import StrictKernel; from implementations.storage import SQLiteAuditStorage; print('Installed wheel imports: OK')"
           "$wheel_venv/bin/shards-kernel" --version
           "$wheel_venv/bin/shards-kernel" demo --json

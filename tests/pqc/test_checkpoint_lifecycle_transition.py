@@ -5,12 +5,13 @@ import unittest
 
 import rfc8785
 
-from . import test_checkpoint_lifecycle as fixtures
-
+from shards_kernel.distributed.pqc import checkpoint_lifecycle_transition
 from shards_kernel.distributed.pqc.checkpoint_lifecycle import LifecycleError
 from shards_kernel.distributed.pqc.checkpoint_lifecycle_transition import (
     verify_policy_transition,
 )
+
+from . import test_checkpoint_lifecycle as fixtures
 
 
 class TransitionTests(unittest.TestCase):
@@ -76,6 +77,9 @@ class TransitionTests(unittest.TestCase):
             policy.resolve(100)["Ed25519"][0],
             "new-Ed25519",
         )
+
+    def test_transition_reexports_the_original_exception_class(self):
+        self.assertIs(checkpoint_lifecycle_transition.LifecycleError, LifecycleError)
 
     def test_valid_compromise_declaration(self):
         self.successor()

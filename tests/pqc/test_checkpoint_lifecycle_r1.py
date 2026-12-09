@@ -1,19 +1,18 @@
 import json
 import sqlite3
 import unittest
-
 from unittest.mock import patch
 
 from shards_kernel.distributed.pqc import checkpoint_lifecycle as lifecycle
-from . import test_checkpoint_lifecycle as policies
-from . import test_checkpoint_lifecycle_rotation as rotation
-from . import test_checkpoint_lifecycle_verify as verification
-
 from shards_kernel.distributed.pqc.checkpoint_anchor import AnchorError
 from shards_kernel.distributed.pqc.checkpoint_lifecycle import LifecycleError
 from shards_kernel.distributed.pqc.checkpoint_lifecycle_verify import (
     verify_lifecycle_checkpoint,
 )
+
+from . import test_checkpoint_lifecycle as policies
+from . import test_checkpoint_lifecycle_rotation as rotation
+from . import test_checkpoint_lifecycle_verify as verification
 
 
 class R1StorageTests(unittest.TestCase):
@@ -23,14 +22,7 @@ class R1StorageTests(unittest.TestCase):
         self.t.setUp()
         self.addCleanup(self.t.doCleanups)
 
-    def assert_bounded_rejection(
-        self, table, limit, size
-    ):
-        self.t.t.mutate(
-            f"UPDATE {table} SET envelope=?",
-            ("x" * size,),
-        )
-
+    def assert_bounded_rejection(self, table, limit):
         original = sqlite3.connect
         observed = []
 
@@ -64,14 +56,12 @@ class R1StorageTests(unittest.TestCase):
         self.assertLessEqual(largest, limit)
 
     def test_checkpoint_read_bounded(self):
-        self.assert_bounded_rejection(
-            "checkpoints", 16384, 32768
-        )
+        self.t.t.mutate("UPDATE checkpoints SET envelope=?", ("x" * 32768,))
+        self.assert_bounded_rejection("checkpoints", 16384)
 
     def test_policy_read_bounded(self):
-        self.assert_bounded_rejection(
-            "lifecycle_policy", 262144, 300000
-        )
+        self.t.t.mutate("UPDATE lifecycle_policy SET envelope=?", ("x" * 300000,))
+        self.assert_bounded_rejection("lifecycle_policy", 262144)
 
     def test_malformed_compare_token(self):
         class FalseComparison:

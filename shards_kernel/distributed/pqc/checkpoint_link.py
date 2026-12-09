@@ -1,5 +1,6 @@
 import hashlib
 import json
+
 import rfc8785
 
 from .checkpoint_authority import verify_authority_checkpoint

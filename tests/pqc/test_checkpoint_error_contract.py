@@ -1,12 +1,17 @@
-import unittest
-import json
 import base64
+import json
+import unittest
 from unittest.mock import patch
 
-from . import test_checkpoint_continuity as fixtures
-
-from shards_kernel.distributed.pqc.checkpoint_v3 import verify_checkpoint
 from shards_kernel.distributed.pqc.checkpoint_authority import verify_authority_checkpoint
+from shards_kernel.distributed.pqc.checkpoint_v3 import (
+    MAX_ENVELOPE_BYTES,
+    CheckpointValidationError,
+    TrustConfigurationError,
+    verify_checkpoint,
+)
+
+from . import test_checkpoint_continuity as fixtures
 
 
 class ErrorContractTests(unittest.TestCase):
@@ -54,6 +59,46 @@ class ErrorContractTests(unittest.TestCase):
             "CheckpointValidationError",
             lambda: verify_checkpoint("{", self.trust),
         )
+
+    def test_transport_requires_text_within_the_utf8_byte_budget(self):
+        for value, message in (
+            (self.raw.encode("utf-8"), "Expected JSON text"),
+            ("é" * (MAX_ENVELOPE_BYTES // 2 + 1), "Envelope too large"),
+        ):
+            with (
+                self.subTest(message=message),
+                self.assertRaisesRegex(CheckpointValidationError, message),
+            ):
+                verify_checkpoint(value, self.trust)
+
+    def test_missing_hybrid_trust_and_invalid_key_identifier_encoding(self):
+        with self.assertRaisesRegex(TrustConfigurationError, "Invalid trusted pair"):
+            verify_checkpoint(self.raw, {"Ed25519": self.trust["Ed25519"]})
+
+        self.envelope["protected"]["key_ids"]["Ed25519"] = "\ud800"
+        with self.assertRaisesRegex(CheckpointValidationError, "Invalid key identifier encoding"):
+            verify_checkpoint(json.dumps(self.envelope), self.trust)
+
+    def test_checkpoint_rejects_unknown_canonicalisation(self):
+        self.envelope["protected"]["canonicalisation"] = "json"
+        with self.assertRaisesRegex(CheckpointValidationError, "Unsupported canonicalisation"):
+            verify_checkpoint(json.dumps(self.envelope), self.trust)
+
+    def test_checkpoint_requires_text_signature(self):
+        self.envelope["signatures"]["ML-DSA-65"] = None
+        with self.assertRaisesRegex(CheckpointValidationError, "Invalid signature encoding"):
+            verify_checkpoint(json.dumps(self.envelope), self.trust)
+
+    def test_invalid_external_policy_is_a_configuration_error(self):
+        for field, value, message in (
+            ("expected_environment", "\ud800", "Invalid environment encoding"),
+            ("revoked_key_ids", frozenset({("unknown", "ed-01")}), "Invalid revocation entry"),
+        ):
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(TrustConfigurationError, message),
+            ):
+                verify_authority_checkpoint(self.raw, self.trust, **{**self.policy, field: value})
 
     def test_invalid_trust(self):
         self.trust["Ed25519"] = 5

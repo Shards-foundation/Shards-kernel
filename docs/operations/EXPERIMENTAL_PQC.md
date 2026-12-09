@@ -50,16 +50,19 @@ requires its own independent review.
 
 | R3 files | Candidate location and adaptation |
 | --- | --- |
-| All nine `checkpoint_*.py` files | Same basenames in `shards_kernel/distributed/pqc/`. Sibling imports became package-relative. The transition module explicitly re-exports its existing `LifecycleError` binding for lint. The UTF-16 reader selects literal SQL for the two accepted table names, preserving the queries and unknown-table error while removing an interpolation flagged by static analysis. |
-| All 23 `test_checkpoint_*.py` files (197 tests) | Same basenames in `tests/pqc/`. Component imports, mock targets and one missing-dependency subprocess import use the new qualified names. Test fixture imports are relative to the test package. |
+| All nine `checkpoint_*.py` files | Same basenames in `shards_kernel/distributed/pqc/`, with sorted, package-relative sibling imports. The transition module re-exports the original `LifecycleError` class. The UTF-16 reader selects literal SQL for the two accepted tables. Private helpers group the existing envelope, payload, policy and revocation checks in their original evaluation order. |
+| All 23 `test_checkpoint_*.py` files (197 inherited tests) | Same basenames in `tests/pqc/`, with qualified component imports and mock targets, relative fixture imports and a fixed missing-dependency subprocess program. Local SQLite fixtures select literal SQL statements. Additional regression cases exercise input rejection, external trust and store state after failures. |
 | Manifests, reviews, contracts, RED scaffolds, patches and historical run logs | Retained in the external reference. |
 
 Each new package initializer contains only a docstring. Package discovery
 uses the existing setuptools configuration. Packaging tests cover dependency
 markers, module discovery and isolation of default and legacy imports.
 The CI quality matrix, dependency canary and tag verification install the
-extra for full-suite collection. The quality matrix also installs the bare
-wheel and runs the inherited suite against the installed wheel.
+extra for full-suite collection. Advisory typechecking includes its dependency
+types. The quality matrix also installs the bare wheel, compares the PQC
+tests in the source archive with the checkout and runs those archived tests
+against the installed wheel. The wheel contains only the runtime package
+and distribution metadata.
 
 ## Reproduce the package checks
 

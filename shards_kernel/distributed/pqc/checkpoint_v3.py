@@ -4,7 +4,6 @@ import json
 import re
 
 import rfc8785
-
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
@@ -12,6 +11,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 from cryptography.hazmat.primitives.asymmetric.mldsa import (
     MLDSA65PublicKey,
 )
+
 
 class CheckpointValidationError(ValueError):
     pass
@@ -109,7 +109,7 @@ def canonical_bytes(value):
         raise CheckpointValidationError("Invalid canonical input") from exc
 
 
-def verify_checkpoint(raw, trusted_pair):
+def _parse_envelope(raw):
     if type(raw) is not str:
         raise CheckpointValidationError("Expected JSON text")
 
@@ -139,7 +139,39 @@ def verify_checkpoint(raw, trusted_pair):
     require_fields(envelope, (
         "payload", "protected", "signatures",
     ))
+    return envelope
 
+
+def _validate_payload(payload):
+    environment = payload["environment"]
+    sequence = payload["sequence"]
+    root = payload["root"]
+
+    if type(environment) is not str or not (
+        1 <= len(environment) <= 128
+    ):
+        raise CheckpointValidationError("Invalid environment")
+
+    if type(sequence) is not int or not (
+        0 <= sequence <= 9007199254740991
+    ):
+        raise CheckpointValidationError("Invalid sequence")
+
+    if type(root) is not str or not re.fullmatch(
+        r"[0-9a-f]{64}", root
+    ):
+        raise CheckpointValidationError("Invalid checkpoint root")
+
+    previous = payload["previous_digest"]
+
+    if type(previous) is not str or not re.fullmatch(
+        r"sha384:[0-9a-f]{96}", previous
+    ):
+        raise CheckpointValidationError("Invalid predecessor digest")
+
+
+def verify_checkpoint(raw, trusted_pair):
+    envelope = _parse_envelope(raw)
     payload = envelope["payload"]
     protected = envelope["protected"]
     signatures = envelope["signatures"]
@@ -170,31 +202,7 @@ def verify_checkpoint(raw, trusted_pair):
     if protected["required_signatures"] != list(SUITE):
         raise CheckpointValidationError("Hybrid policy violation")
 
-    environment = payload["environment"]
-    sequence = payload["sequence"]
-    root = payload["root"]
-
-    if type(environment) is not str or not (
-        1 <= len(environment) <= 128
-    ):
-        raise CheckpointValidationError("Invalid environment")
-
-    if type(sequence) is not int or not (
-        0 <= sequence <= 9007199254740991
-    ):
-        raise CheckpointValidationError("Invalid sequence")
-
-    if type(root) is not str or not re.fullmatch(
-        r"[0-9a-f]{64}", root
-    ):
-        raise CheckpointValidationError("Invalid checkpoint root")
-
-    previous = payload["previous_digest"]
-
-    if type(previous) is not str or not re.fullmatch(
-        r"sha384:[0-9a-f]{96}", previous
-    ):
-        raise CheckpointValidationError("Invalid predecessor digest")
+    _validate_payload(payload)
 
     expected_digest = "sha384:" + hashlib.sha384(
         canonical_bytes(payload)

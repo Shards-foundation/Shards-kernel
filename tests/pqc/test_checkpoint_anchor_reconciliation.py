@@ -1,11 +1,11 @@
 import multiprocessing as mp
 import unittest
 
-from . import test_checkpoint_anchor as fixtures
-
-from shards_kernel.distributed.pqc.checkpoint_anchor import AuthorityAnchor, AnchorError
+from shards_kernel.distributed.pqc.checkpoint_anchor import AnchorError, AuthorityAnchor
 from shards_kernel.distributed.pqc.checkpoint_authority import verify_authority_checkpoint
 from shards_kernel.distributed.pqc.checkpoint_v3 import TrustConfigurationError
+
+from . import test_checkpoint_anchor as fixtures
 
 
 class ReconciliationTests(unittest.TestCase):

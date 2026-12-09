@@ -2,18 +2,17 @@ import copy
 import sqlite3
 import threading
 import unittest
-
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from unittest.mock import patch
-
-from . import test_checkpoint_lifecycle as policies
-from . import test_checkpoint_lifecycle_anchor as fixtures
 
 from shards_kernel.distributed.pqc.checkpoint_anchor import AnchorError
 from shards_kernel.distributed.pqc.checkpoint_lifecycle_rotation import (
     RotatingLifecycleAnchor,
 )
+
+from . import test_checkpoint_lifecycle as policies
+from . import test_checkpoint_lifecycle_anchor as fixtures
 
 
 class RotationTests(unittest.TestCase):

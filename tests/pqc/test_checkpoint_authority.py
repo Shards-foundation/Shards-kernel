@@ -1,8 +1,9 @@
-import unittest
 import json
+import unittest
+
+from shards_kernel.distributed.pqc.checkpoint_authority import verify_authority_checkpoint
 
 from . import test_checkpoint_v3 as fixtures
-from shards_kernel.distributed.pqc.checkpoint_authority import verify_authority_checkpoint
 
 
 class AuthorityTests(unittest.TestCase):

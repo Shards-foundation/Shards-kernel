@@ -1,9 +1,6 @@
-import unittest
-import json
 import base64
-
-from . import test_checkpoint_v3 as fixtures
-from shards_kernel.distributed.pqc.checkpoint_v3 import verify_checkpoint
+import json
+import unittest
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
@@ -11,6 +8,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 from cryptography.hazmat.primitives.asymmetric.mldsa import (
     MLDSA65PrivateKey,
 )
+
+from shards_kernel.distributed.pqc.checkpoint_v3 import verify_checkpoint
+
+from . import test_checkpoint_v3 as fixtures
 
 
 class AdversarialTests(unittest.TestCase):

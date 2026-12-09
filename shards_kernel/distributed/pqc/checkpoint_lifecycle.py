@@ -4,11 +4,9 @@ import base64
 import hashlib
 import json
 import re
-
 from dataclasses import dataclass
 
 import rfc8785
-
 from cryptography.exceptions import (
     InvalidSignature,
     UnsupportedAlgorithm,
@@ -21,13 +19,12 @@ from cryptography.hazmat.primitives.asymmetric.mldsa import (
 )
 
 from .checkpoint_v3 import (
+    decode_signature,
     reject_duplicates,
     reject_number,
     validate_key_id,
     validate_trusted_pair,
-    decode_signature,
 )
-
 
 SUITE = ("Ed25519", "ML-DSA-65")
 

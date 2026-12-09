@@ -2,12 +2,11 @@ import base64
 import json
 import sqlite3
 import unittest
-
 from contextlib import closing
 
-from . import test_checkpoint_anchor as fixtures
-
 from shards_kernel.distributed.pqc.checkpoint_anchor import AnchorError
+
+from . import test_checkpoint_anchor as fixtures
 
 
 class R2Tests(unittest.TestCase):

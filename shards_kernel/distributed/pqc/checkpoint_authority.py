@@ -1,12 +1,12 @@
 import re
 
 from .checkpoint_v3 import (
-    verify_checkpoint,
-    validate_trusted_pair,
-    validate_key_id,
-    TrustConfigurationError,
-    CheckpointAuthorityError,
     SUITE,
+    CheckpointAuthorityError,
+    TrustConfigurationError,
+    validate_key_id,
+    validate_trusted_pair,
+    verify_checkpoint,
 )
 
 POLICY_FIELDS = frozenset({
@@ -18,16 +18,7 @@ POLICY_FIELDS = frozenset({
 })
 
 
-def verify_authority_checkpoint(raw, trusted_pair, **policy):
-    if set(policy) != POLICY_FIELDS:
-        raise TrustConfigurationError("Invalid policy fields")
-
-    environment = policy["expected_environment"]
-    sequence = policy["expected_sequence"]
-    root = policy["expected_root"]
-    previous = policy["expected_previous_digest"]
-    revoked = policy["revoked_key_ids"]
-
+def _validate_expected_checkpoint(environment, sequence, root, previous):
     if type(environment) is not str or not 1 <= len(environment) <= 128:
         raise TrustConfigurationError("Invalid trusted environment")
 
@@ -47,6 +38,8 @@ def verify_authority_checkpoint(raw, trusted_pair, **policy):
     ):
         raise TrustConfigurationError("Invalid trusted predecessor")
 
+
+def _validate_revocations(revoked):
     if type(revoked) is not frozenset:
         raise TrustConfigurationError("Invalid revocation policy")
 
@@ -61,6 +54,19 @@ def verify_authority_checkpoint(raw, trusted_pair, **policy):
 
         validate_key_id(entry[1], TrustConfigurationError)
 
+
+def verify_authority_checkpoint(raw, trusted_pair, **policy):
+    if set(policy) != POLICY_FIELDS:
+        raise TrustConfigurationError("Invalid policy fields")
+
+    environment = policy["expected_environment"]
+    sequence = policy["expected_sequence"]
+    root = policy["expected_root"]
+    previous = policy["expected_previous_digest"]
+    revoked = policy["revoked_key_ids"]
+
+    _validate_expected_checkpoint(environment, sequence, root, previous)
+    _validate_revocations(revoked)
     validate_trusted_pair(trusted_pair)
     trusted_pair = dict(trusted_pair)
 

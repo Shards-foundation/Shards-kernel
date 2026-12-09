@@ -1,10 +1,12 @@
-import unittest
-import json
 import hashlib
+import json
+import unittest
+
 import rfc8785
 
-from . import test_checkpoint_continuity as fixtures
 from shards_kernel.distributed.pqc.checkpoint_link import verify_and_link
+
+from . import test_checkpoint_continuity as fixtures
 
 
 class LinkTests(unittest.TestCase):

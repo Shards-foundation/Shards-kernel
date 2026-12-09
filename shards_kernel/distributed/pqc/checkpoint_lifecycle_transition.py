@@ -1,11 +1,14 @@
 """Authenticated succession of pinned lifecycle policies."""
 
+from . import checkpoint_lifecycle as _lifecycle
 from .checkpoint_lifecycle import (
-    LifecycleError as LifecycleError,
     integer,
     require,
     verify_lifecycle_policy,
 )
+
+# Preserve the exception name exposed by the original transition module.
+LifecycleError = _lifecycle.LifecycleError
 
 
 def verify_policy_transition(
