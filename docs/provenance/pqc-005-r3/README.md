@@ -18,6 +18,9 @@ tar -xzf reference.tar.gz -C "$snapshot"
 (cd "$snapshot" && sha256sum --strict -c "$manifest")
 ```
 
-The source archive includes the signed checkpoint, anchor and lifecycle
+The archive is a frozen historical R3 reference, not the current Kernel
+implementation. It includes the original checkpoint, anchor and lifecycle
 implementations, their tests, contracts and historical qualification records.
+Current package sources and tests may differ through independently reviewed
+adaptations and subsequent remediation.
 The Kernel wheel and sdist exclude this reference material.

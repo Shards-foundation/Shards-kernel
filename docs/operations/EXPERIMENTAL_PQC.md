@@ -43,8 +43,10 @@ scope. Production integration remains **HOLD**.
 
 ## Bootstrap and recovery
 
+Experimental anchor qualification is limited to Linux.
 Use an operator-controlled directory on a local filesystem supporting SQLite
-locking and atomic same-filesystem hard links. Only trusted processes may write
+locking, POSIX descriptor permissions and atomic same-filesystem hard links.
+Windows bootstrap compatibility is not qualified. Only trusted processes may write
 there. Both anchors verify the candidate against the authenticated bootstrap
 pin and external watermark before creating storage. They commit SQLite to a
 private sibling file, close it, then publish it with a single exclusive hard
@@ -59,9 +61,15 @@ authenticated policy where applicable, and the latest independent watermark.
   `head()`. Compare the verified result to the retained external evidence.
   A matching commit can be acknowledged even when the caller observed an error.
   A later head requires independent continuity reconciliation.
-- If the authority path and SQLite sidecars are absent and independent records
-  still authorise this initial bootstrap, retry with the same authenticated
-  inputs. Interruption before publication can leave a private
+- Retry initial bootstrap only when independently authenticated records
+  positively establish that no previously authoritative publication exists
+  for this authority lineage, and the authority path and SQLite sidecars
+  are absent. Use the same authenticated inputs.
+  Absence of the store, sidecars or a newer watermark is not sufficient
+  evidence of non-publication. If publication history remains uncertain,
+  stop and reconcile against independent authority records. If previously
+  committed authority state has been lost, recover a verified backup
+  rather than reinitialising the authority. Interruption before publication can leave a private
   `.pqc-bootstrap-*` file and journal. Bootstrap never reads these leftovers.
   After all initialisers have stopped, the operator can quarantine them.
 - Preserve every existing empty, corrupt, unexpected or conflicting authority
@@ -81,8 +89,11 @@ and a valid but mismatched authority expectation as `CheckpointAuthorityError`.
 When the lifecycle checkpoint wrapper receives a `TrustConfigurationError`
 from the verifier, it raises `LifecycleConfigurationError`, catchable as both
 `LifecycleError` and `TrustConfigurationError`, with its original cause.
-Policy and epoch rejection retain their lifecycle errors. Anchor callers receive
-`AnchorConfigurationError` for verifier configuration failures.
+The standalone lifecycle checkpoint wrapper retains lifecycle errors for
+policy and epoch rejection. The persistent lifecycle anchor instead maps
+invalid policy and verifier configuration to `AnchorConfigurationError`,
+rejected signing epochs and authority mismatches to `AnchorAuthorityError`,
+and rejected checkpoint signatures to `AnchorSignatureError`.
 
 ## Provenance and adaptations
 
