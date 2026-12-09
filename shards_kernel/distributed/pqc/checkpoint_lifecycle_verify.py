@@ -5,6 +5,11 @@ from .checkpoint_lifecycle import (
     verify_lifecycle_policy,
 )
 from .checkpoint_link import verify_and_link
+from .checkpoint_v3 import TrustConfigurationError
+
+
+class LifecycleConfigurationError(LifecycleError, TrustConfigurationError):
+    """Malformed checkpoint configuration supplied to the lifecycle wrapper."""
 
 
 def verify_lifecycle_checkpoint(
@@ -38,6 +43,8 @@ def verify_lifecycle_checkpoint(
             revoked_key_ids=frozenset(),
         )
 
+    except TrustConfigurationError as exc:
+        raise LifecycleConfigurationError("Invalid checkpoint trust configuration") from exc
     except ValueError as exc:
         raise LifecycleError(
             "Lifecycle checkpoint rejected"

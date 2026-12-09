@@ -1,3 +1,4 @@
+import base64
 import json
 import multiprocessing
 import os
@@ -5,9 +6,14 @@ import sqlite3
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from unittest.mock import patch
 
-from shards_kernel.distributed.pqc.checkpoint_anchor import AnchorError
+from shards_kernel.distributed.pqc.checkpoint_anchor import (
+    AnchorAuthorityError,
+    AnchorError,
+    AnchorSignatureError,
+)
 
 from . import test_checkpoint_anchor as fixtures
 
@@ -50,7 +56,8 @@ class AnchorFaultTests(unittest.TestCase):
 
             try:
                 return self.advance(raw, root)
-            except AnchorError:
+            except AnchorError as exc:
+                self.assertEqual(str(exc), "Stale or conflicting authority head")
                 return None
 
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -61,7 +68,7 @@ class AnchorFaultTests(unittest.TestCase):
         self.assertEqual(len(winners), 1)
         self.assertEqual(self.anchor.head(), winners[0])
 
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn, conn:
             count = conn.execute(
                 "SELECT COUNT(*) FROM checkpoints"
             ).fetchone()[0]
@@ -86,8 +93,10 @@ class AnchorFaultTests(unittest.TestCase):
             "shards_kernel.distributed.pqc.checkpoint_anchor.sqlite3.connect",
             side_effect=connect,
         ):
-            with self.assertRaises(AnchorError):
+            with self.assertRaisesRegex(AnchorError, "Authority storage failure") as raised:
                 self.advance(raw)
+        self.assertIsInstance(raised.exception.__cause__, sqlite3.OperationalError)
+        self.assertEqual(str(raised.exception.__cause__), "Injected commit failure")
 
         self.assertEqual(self.anchor.head(), self.initial)
 
@@ -144,40 +153,42 @@ class AnchorFaultTests(unittest.TestCase):
     def test_stored_root_tampering(self):
         self.advance(self.candidate())
 
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute(
                 "UPDATE checkpoints SET root=? "
                 "WHERE sequence=45",
                 ("f" * 64,),
             )
 
-        with self.assertRaises(AnchorError):
+        with self.assertRaisesRegex(AnchorAuthorityError, "Checkpoint authority rejected"):
             self.anchor.head()
 
     def test_stored_digest_tampering(self):
         self.advance(self.candidate())
 
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute(
                 "UPDATE checkpoints SET digest=? "
                 "WHERE sequence=45",
                 ("sha384:" + "f" * 96,),
             )
 
-        with self.assertRaises(AnchorError):
+        with self.assertRaisesRegex(AnchorError, "Stored digest mismatch"):
             self.anchor.head()
 
     def test_stored_signature_tampering(self):
         self.advance(self.candidate())
 
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn, conn:
             raw = conn.execute(
                 "SELECT envelope FROM checkpoints "
                 "WHERE sequence=45"
             ).fetchone()[0]
 
             envelope = json.loads(raw)
-            envelope["signatures"]["Ed25519"] = "AAAA"
+            signature = bytearray(base64.b64decode(envelope["signatures"]["Ed25519"]))
+            signature[0] ^= 1
+            envelope["signatures"]["Ed25519"] = base64.b64encode(signature).decode()
 
             conn.execute(
                 "UPDATE checkpoints SET envelope=? "
@@ -185,24 +196,24 @@ class AnchorFaultTests(unittest.TestCase):
                 (json.dumps(envelope),),
             )
 
-        with self.assertRaises(AnchorError):
+        with self.assertRaisesRegex(AnchorSignatureError, "Checkpoint signature rejected"):
             self.anchor.head()
 
     def test_deleted_bootstrap_detected(self):
         self.advance(self.candidate())
 
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute(
                 "DELETE FROM checkpoints WHERE sequence=42"
             )
 
-        with self.assertRaises(AnchorError):
+        with self.assertRaisesRegex(AnchorError, "Bootstrap pin mismatch"):
             self.anchor.head()
 
     def test_same_sequence_wrong_primary_root(self):
         self.advance(self.candidate())
 
-        with self.assertRaises(AnchorError):
+        with self.assertRaisesRegex(AnchorError, "Primary root mismatch"):
             self.anchor.verify_primary(
                 sequence=45, root="f" * 64
             )
@@ -215,7 +226,7 @@ class AnchorFaultTests(unittest.TestCase):
         backup = sqlite3.connect(":memory:")
 
         try:
-            with sqlite3.connect(self.path) as conn:
+            with closing(sqlite3.connect(self.path)) as conn, conn:
                 conn.backup(backup)
 
             committed = self.advance(self.candidate())
@@ -224,7 +235,7 @@ class AnchorFaultTests(unittest.TestCase):
                 committed.digest, self.initial.digest
             )
 
-            with sqlite3.connect(self.path) as conn:
+            with closing(sqlite3.connect(self.path)) as conn, conn:
                 backup.backup(conn)
 
             self.assertEqual(

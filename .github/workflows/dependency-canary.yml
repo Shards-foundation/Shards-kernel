@@ -29,9 +29,8 @@ jobs:
       - name: Install package and latest tooling
         run: |
           python -m pip install --upgrade pip
-          # Exercise the same optional test paths as CI (crypto, property tests,
-          # HTTP adapters and MCP). The bare package intentionally has no
-          # runtime dependencies and cannot run the complete test suite.
+          # Run the crypto, PQC, property, HTTP adapter and MCP tests. PQC pins
+          # cryptography and rfc8785. The eager upgrade below probes tool versions.
           python -m pip install -e ".[dev,crypto,mcp,pqc]"
           python -m pip install --upgrade --upgrade-strategy eager pytest ruff mypy build
 

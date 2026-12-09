@@ -9,7 +9,11 @@ from cryptography.hazmat.primitives.asymmetric.mldsa import (
     MLDSA65PrivateKey,
 )
 
-from shards_kernel.distributed.pqc.checkpoint_v3 import verify_checkpoint
+from shards_kernel.distributed.pqc.checkpoint_v3 import (
+    CheckpointSignatureError,
+    CheckpointValidationError,
+    verify_checkpoint,
+)
 
 from . import test_checkpoint_v3 as fixtures
 
@@ -38,12 +42,12 @@ class AdversarialTests(unittest.TestCase):
 
     def test_valid_ed_invalid_ml(self):
         self.corrupt_signature("ML-DSA-65")
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(CheckpointSignatureError, "ML-DSA-65 verification failed"):
             self.verify()
 
     def test_valid_ml_invalid_ed(self):
         self.corrupt_signature("Ed25519")
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(CheckpointSignatureError, "Ed25519 verification failed"):
             self.verify()
 
     def test_wrong_ed_public_key(self):
@@ -51,7 +55,7 @@ class AdversarialTests(unittest.TestCase):
             "ed-01",
             Ed25519PrivateKey.generate().public_key(),
         )
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(CheckpointSignatureError, "Ed25519 verification failed"):
             self.verify()
 
     def test_wrong_ml_public_key(self):
@@ -59,23 +63,23 @@ class AdversarialTests(unittest.TestCase):
             "ml-01",
             MLDSA65PrivateKey.generate().public_key(),
         )
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(CheckpointSignatureError, "ML-DSA-65 verification failed"):
             self.verify()
 
     def test_duplicate_field(self):
         raw = json.dumps(self.envelope)
         raw = '{"payload":null,' + raw[1:]
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(CheckpointValidationError, "Duplicate JSON key"):
             verify_checkpoint(raw, self.trust)
 
     def test_oversized_envelope(self):
         raw = json.dumps(self.envelope) + " " * 16384
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(CheckpointValidationError, "Envelope too large"):
             verify_checkpoint(raw, self.trust)
 
     def test_unknown_field(self):
         self.envelope["override"] = True
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(CheckpointValidationError, "Invalid object fields"):
             self.verify()
 
     def test_transport_formatting(self):

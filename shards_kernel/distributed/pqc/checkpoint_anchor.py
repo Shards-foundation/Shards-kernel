@@ -8,6 +8,7 @@ import codecs
 import os
 import re
 import sqlite3
+import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -148,7 +149,7 @@ class AuthorityAnchor:
     ):
         self.path = Path(path).absolute()
         if type(trusted_pair) is not dict:
-            raise AnchorError(
+            raise AnchorConfigurationError(
                 "Invalid trusted pair container"
             )
 
@@ -192,12 +193,12 @@ class AuthorityAnchor:
         return watermark
 
     @contextmanager
-    def _transaction(self, *, write=False):
+    def _transaction(self, *, write=False, path=None):
         conn = None
 
         try:
             conn = sqlite3.connect(
-                self.path.as_uri() + "?mode=rw",
+                (self.path if path is None else path).as_uri() + "?mode=rw",
                 uri=True,
                 timeout=5,
                 isolation_level=None,
@@ -229,6 +230,47 @@ class AuthorityAnchor:
         finally:
             if conn is not None:
                 conn.close()
+
+    @contextmanager
+    def _bootstrap_transaction(self):
+        """Publish a closed SQLite database once, in a trusted local directory."""
+        if os.path.lexists(self.path):
+            raise AnchorError("Authority storage already exists")
+
+        # Opening a new main file beside a previous SQLite journal could replay
+        # state from another store. Only the operator can reconcile these files.
+        for suffix in ("-journal", "-wal", "-shm"):
+            if os.path.lexists(str(self.path) + suffix):
+                raise AnchorError("SQLite sidecar exists; reconcile authority storage")
+
+        staged = None
+        try:
+            fd, name = tempfile.mkstemp(prefix=".pqc-bootstrap-", dir=self.path.parent)
+            staged = Path(name)
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+
+            with self._transaction(write=True, path=staged) as conn:
+                yield conn
+
+            # The default rollback-journal transaction has committed and closed.
+            # link() is an atomic no-replace operation on this local filesystem.
+            try:
+                os.link(staged, self.path)
+            except FileExistsError as exc:
+                raise AnchorError("Authority storage already exists") from exc
+            except OSError as exc:
+                raise AnchorError("Bootstrap publication uncertain; reconcile authority storage") from exc
+        except OSError as exc:
+            raise AnchorError("Cannot prepare private authority storage") from exc
+        finally:
+            if staged is not None:
+                try:
+                    staged.unlink()
+                except OSError as exc:
+                    raise AnchorError("Bootstrap cleanup failed; reconcile authority storage") from exc
 
     def _verify(self, raw, sequence, root, previous):
         try:
@@ -398,7 +440,7 @@ class AuthorityAnchor:
 
         return head, len(rows)
 
-    def bootstrap(
+    def _bootstrap_head(
         self,
         raw,
         *,
@@ -423,20 +465,21 @@ class AuthorityAnchor:
                 "Bootstrap conflicts with trusted watermark"
             )
 
-        # Exclusive creation prevents implicit reinitialisation.
-        try:
-            fd = os.open(
-                self.path,
-                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                0o600,
-            )
-            os.close(fd)
-        except OSError as exc:
-            raise AnchorError(
-                "Authority storage already exists or unavailable"
-            ) from exc
+        return head
 
-        with self._transaction(write=True) as conn:
+    def bootstrap(
+        self,
+        raw,
+        *,
+        expected_sequence,
+        expected_root,
+        expected_previous_digest,
+    ):
+        head = self._bootstrap_head(
+            raw, expected_sequence=expected_sequence, expected_root=expected_root,
+            expected_previous_digest=expected_previous_digest,
+        )
+        with self._bootstrap_transaction() as conn:
             conn.execute(CHECKPOINT_SCHEMA)
 
             conn.execute(

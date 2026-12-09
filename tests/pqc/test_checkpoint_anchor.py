@@ -114,9 +114,20 @@ class AuthorityAnchorTests(unittest.TestCase):
         anchor = self.bootstrap()
         initial = anchor.head()
         failure = ValueError("backend unavailable")
-        with patch.object(checkpoint_anchor, "verify_and_link", side_effect=failure):
+        candidate = self.checkpoint(45, "b" * 64, initial.digest)
+        observed = []
+
+        def verify(raw, *args, **kwargs):
+            observed.append(raw)
+            if raw == candidate:
+                raise failure
+            return verify_and_link(raw, *args, **kwargs)
+
+        with patch.object(checkpoint_anchor, "verify_and_link", side_effect=verify):
             with self.assertRaisesRegex(AnchorError, "Unexpected verifier value error") as raised:
-                self.advance(anchor)
+                anchor.advance(candidate, expected_head_digest=initial.digest,
+                               expected_sequence=45, expected_root="b" * 64)
+        self.assertEqual(observed, [self.raw, candidate])
         self.assertIs(raised.exception.__cause__, failure)
         self.assertEqual(self.anchor().head(), initial)
 

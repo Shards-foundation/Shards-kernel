@@ -21,7 +21,11 @@ verifier. [Signed authority checkpoints](SIGNED_AUTHORITY_CHECKPOINTS.md)
 
 The v3 verifier requires Ed25519 and ML-DSA-65 over the same protected
 metadata. It uses RFC 8785 canonicalisation, SHA-384 and separate domains
-for signatures and links. Stateless verification can be repeated.
+for signatures and links. The link identifies the canonical full envelope,
+including both signatures. Whitespace and member order do not affect the link.
+Re-signing identical content can produce different ML-DSA signature bytes and
+a different link. Retain the accepted envelope and use its verified link as the
+successor's predecessor. Stateless verification can be repeated.
 The caller supplies independently authenticated governance keys, policy
 pins, revocation state, expected journal values and checkpoint watermarks.
 Local verification cannot establish the provenance or freshness of these
@@ -37,28 +41,72 @@ Governance-key rotation, recovery of compromised history, peak memory,
 power-loss durability and production scaling remain outside the qualified
 scope. Production integration remains **HOLD**.
 
+## Bootstrap and recovery
+
+Use an operator-controlled directory on a local filesystem supporting SQLite
+locking and atomic same-filesystem hard links. Only trusted processes may write
+there. Both anchors verify the candidate against the authenticated bootstrap
+pin and external watermark before creating storage. They commit SQLite to a
+private sibling file, close it, then publish it with a single exclusive hard
+link. The published store has mode 0600 even under a restrictive process umask.
+Concurrent initialisers cannot replace the winner.
+
+After any interrupted or ambiguous bootstrap, quiesce writers and reconcile
+the intended path using the original trust configuration, the current
+authenticated policy where applicable, and the latest independent watermark.
+
+- If the authority path exists, reopen it with the correct anchor and call
+  `head()`. Compare the verified result to the retained external evidence.
+  A matching commit can be acknowledged even when the caller observed an error.
+  A later head requires independent continuity reconciliation.
+- If the authority path and SQLite sidecars are absent and independent records
+  still authorise this initial bootstrap, retry with the same authenticated
+  inputs. Interruption before publication can leave a private
+  `.pqc-bootstrap-*` file and journal. Bootstrap never reads these leftovers.
+  After all initialisers have stopped, the operator can quarantine them.
+- Preserve every existing empty, corrupt, unexpected or conflicting authority
+  file and its sidecars. This includes files stranded by older versions.
+  Stop and reconcile against independently retained records or restore a
+  verified backup. Neither an unreadable store nor a missing path establishes
+  that a previously committed authority can safely start over.
+
+The publication operation defines when the new store becomes authoritative.
+An internal SQLite commit alone does not publish it. Physical power-loss
+durability and cross-domain advancement of the external watermark remain open.
+
+## Error classification
+
+The checkpoint verifier reports malformed local trust as `TrustConfigurationError`
+and a valid but mismatched authority expectation as `CheckpointAuthorityError`.
+When the lifecycle checkpoint wrapper receives a `TrustConfigurationError`
+from the verifier, it raises `LifecycleConfigurationError`, catchable as both
+`LifecycleError` and `TrustConfigurationError`, with its original cause.
+Policy and epoch rejection retain their lifecycle errors. Anchor callers receive
+`AnchorConfigurationError` for verifier configuration failures.
+
 ## Provenance and adaptations
 
-The Kernel base is `94ca1fc90aed026fffde4aa21909ba324b12e005`. The
-accepted source is `/home/ubuntu/workspaces/shards-pqc-005-r3`. Its
-97-file manifest `/home/ubuntu/PQC005_R3_SHA256SUMS.gOuYnn` has SHA-256
+The Kernel base is `94ca1fc90aed026fffde4aa21909ba324b12e005`. The complete
+97-file accepted R3 source and evidence snapshot, including `TRUST_BOUNDARY.md`,
+`ANCHOR_CONTRACT.md` and `LIFECYCLE_CONTRACT.md`, is preserved in the repository.
+The original manifest SHA-256 is
 `0913069792cd2224319aeab6a4e523cf784dc4b6491bcdc9dfc77fca5470ef0a`.
-The reference contracts are `TRUST_BOUNDARY.md`, `ANCHOR_CONTRACT.md` and
-`LIFECYCLE_CONTRACT.md`. The operator's separate R3 acceptance record covers
-that fingerprint and the experimental offline scope. This package candidate
-requires its own independent review.
+The adjacent acceptance record is the operator-supplied transcription for that
+offline R3 candidate. Independent acceptance is required for each package revision.
+[Reference archive and manifests](../provenance/pqc-005-r3/README.md)
 
 | R3 files | Candidate location and adaptation |
 | --- | --- |
 | All nine `checkpoint_*.py` files | Same basenames in `shards_kernel/distributed/pqc/`, with sorted, package-relative sibling imports. The transition module re-exports the original `LifecycleError` class. The UTF-16 reader selects literal SQL for the two accepted tables. Private helpers group the existing envelope, payload, policy and revocation checks in their original evaluation order. |
 | All 23 `test_checkpoint_*.py` files (197 inherited tests) | Same basenames in `tests/pqc/`, with qualified component imports and mock targets, relative fixture imports and a fixed missing-dependency subprocess program. Local SQLite fixtures select literal SQL statements. Additional regression cases exercise input rejection, external trust and store state after failures. |
-| Manifests, reviews, contracts, RED scaffolds, patches and historical run logs | Retained in the external reference. |
+| Manifests, reviews, contracts, RED scaffolds, patches and historical run logs | Retained in the repository reference archive, outside both package distributions. |
 
 Each new package initializer contains only a docstring. Package discovery
 uses the existing setuptools configuration. Packaging tests cover dependency
 markers, module discovery and isolation of default and legacy imports.
 The CI quality matrix, dependency canary and tag verification install the
-extra for full-suite collection. Advisory typechecking includes its dependency
+extra for full-suite collection. The canary probes newer development tools
+with the accepted PQC cryptography and RFC 8785 pins in effect. Advisory typechecking includes its dependency
 types. The quality matrix also installs the bare wheel, compares the PQC
 tests in the source archive with the checkout and runs those archived tests
 against the installed wheel. The wheel contains only the runtime package
@@ -69,7 +117,7 @@ and distribution metadata.
 Run the source checks in a development environment with the selected extras.
 
 ```sh
-python -m pip install -e ".[dev,crypto,mcp,pqc]"
+python -m pip install -e ".[dev,crypto,mcp,pqc]" build
 python -m pytest -q tests/test_pqc_package.py tests/pqc tests/test_signed_authority_checkpoint.py
 python -m build
 python scripts/ci/check_wheel_identity.py dist/*.whl

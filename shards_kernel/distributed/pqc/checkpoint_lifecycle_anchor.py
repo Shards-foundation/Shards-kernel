@@ -3,8 +3,6 @@
 Policy replacement is deliberately not supported here.
 """
 
-import os
-
 from .checkpoint_anchor import (
     CHECKPOINT_SCHEMA,
     AnchorAuthorityError,
@@ -226,36 +224,11 @@ class LifecycleAnchor(AuthorityAnchor):
         expected_root,
         expected_previous_digest,
     ):
-        head = self._verify(
-            raw,
-            expected_sequence,
-            expected_root,
-            expected_previous_digest,
+        head = self._bootstrap_head(
+            raw, expected_sequence=expected_sequence, expected_root=expected_root,
+            expected_previous_digest=expected_previous_digest,
         )
-
-        if head.digest != self.bootstrap_digest:
-            raise AnchorError("Bootstrap pin mismatch")
-
-        watermark = self._checked_watermark()
-
-        if watermark is not None and watermark != head:
-            raise AnchorError(
-                "Bootstrap conflicts with trusted watermark"
-            )
-
-        try:
-            fd = os.open(
-                self.path,
-                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                0o600,
-            )
-            os.close(fd)
-        except OSError as exc:
-            raise AnchorError(
-                "Authority storage unavailable or exists"
-            ) from exc
-
-        with self._transaction(write=True) as conn:
+        with self._bootstrap_transaction() as conn:
             conn.execute(CHECKPOINT_SCHEMA)
             conn.execute(POLICY_SCHEMA)
 

@@ -61,6 +61,8 @@ postgres = ["psycopg[binary]>=3.2,<4"]
 dev = [
     "textual>=8.2,<9",  # Exercise the optional terminal UI on every CI Python version.
     "pytest>=9.2.0",
+    "rich",  # Imported directly by terminal rendering tests.
+    "packaging",  # Distribution metadata and PEP 508 marker tests.
     "pytest-cov>=7.1.0",
     "defusedxml>=0.7.1,<1",  # Safe JUnit parsing for acceptance report tests.
     "cryptography>=43,<51",  # Optional crypto path is exercised by the full test suite.

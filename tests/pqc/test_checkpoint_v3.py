@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.asymmetric.mldsa import (
     MLDSA65PrivateKey,
 )
 
-from shards_kernel.distributed.pqc.checkpoint_v3 import verify_checkpoint
+from shards_kernel.distributed.pqc.checkpoint_v3 import CheckpointValidationError, verify_checkpoint
 
 
 class HybridCheckpointTests(unittest.TestCase):
@@ -76,38 +76,38 @@ class HybridCheckpointTests(unittest.TestCase):
 
     def test_missing_mldsa(self):
         del self.envelope["signatures"]["ML-DSA-65"]
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(CheckpointValidationError, "Invalid object fields"):
             self.verify()
 
     def test_missing_ed25519(self):
         del self.envelope["signatures"]["Ed25519"]
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(CheckpointValidationError, "Invalid object fields"):
             self.verify()
 
     def test_payload_tampering(self):
         self.envelope["payload"]["sequence"] = 43
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(CheckpointValidationError, "Payload integrity failure"):
             self.verify()
 
     def test_schema_downgrade(self):
         self.envelope["protected"]["schema"] = (
             "shards.checkpoint.v2"
         )
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(CheckpointValidationError, "Unsupported checkpoint schema"):
             self.verify()
 
     def test_policy_tampering(self):
         self.envelope["protected"]["required_signatures"] = [
             "Ed25519"
         ]
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(CheckpointValidationError, "Hybrid policy violation"):
             self.verify()
 
     def test_key_substitution(self):
         self.envelope["protected"]["key_ids"]["Ed25519"] = (
             "unknown-key"
         )
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(CheckpointValidationError, "Untrusted key identifier"):
             self.verify()
 
 

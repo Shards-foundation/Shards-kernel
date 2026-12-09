@@ -156,7 +156,8 @@ class RotationTests(unittest.TestCase):
 
             try:
                 return self.rotate(policy)
-            except AnchorError:
+            except AnchorError as exc:
+                self.assertEqual(str(exc), "Persisted lifecycle policy mismatch")
                 return None
 
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -269,7 +270,12 @@ class RotationTests(unittest.TestCase):
 
             try:
                 return name, action()
-            except AnchorError:
+            except AnchorError as exc:
+                expected = (
+                    "Stale checkpoint authority head" if name == "policy"
+                    else "Persisted lifecycle policy mismatch"
+                )
+                self.assertEqual(str(exc), expected)
                 return name, None
 
         with ThreadPoolExecutor(max_workers=2) as pool:

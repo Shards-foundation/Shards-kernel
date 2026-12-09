@@ -64,10 +64,10 @@ class WatermarkTests(unittest.TestCase):
 
             pinned = self.pinned(committed)
 
-            with self.assertRaises(AnchorError):
+            with self.assertRaisesRegex(AnchorError, "Trusted watermark missing from history"):
                 pinned.head()
 
-            with self.assertRaises(AnchorError):
+            with self.assertRaisesRegex(AnchorError, "Trusted watermark missing from history"):
                 pinned.verify_primary(
                     sequence=42,
                     root="a" * 64,
@@ -77,7 +77,7 @@ class WatermarkTests(unittest.TestCase):
                 46, "c" * 64, self.initial.digest
             )
 
-            with self.assertRaises(AnchorError):
+            with self.assertRaisesRegex(AnchorError, "Trusted watermark missing from history"):
                 pinned.advance(
                     raw,
                     expected_head_digest=self.initial.digest,
@@ -120,7 +120,7 @@ class WatermarkTests(unittest.TestCase):
             alternate.digest, committed.digest
         )
 
-        with self.assertRaises(AnchorError):
+        with self.assertRaisesRegex(AnchorError, "Trusted watermark conflict"):
             self.pinned(committed, fork_path).head()
 
     def test_watermark_root_mismatch(self):
@@ -131,7 +131,7 @@ class WatermarkTests(unittest.TestCase):
             root="f" * 64,
         )
 
-        with self.assertRaises(AnchorError):
+        with self.assertRaisesRegex(AnchorError, "Trusted watermark conflict"):
             self.pinned(invalid).head()
 
     def test_old_bootstrap_cannot_replace_missing_history(self):
@@ -141,7 +141,7 @@ class WatermarkTests(unittest.TestCase):
 
         pinned = self.pinned(committed, missing)
 
-        with self.assertRaises(AnchorError):
+        with self.assertRaisesRegex(AnchorError, "Bootstrap conflicts with trusted watermark"):
             pinned.bootstrap(
                 self.fixture.raw,
                 **self.fixture.policy,
@@ -150,12 +150,12 @@ class WatermarkTests(unittest.TestCase):
         self.assertFalse(missing.exists())
 
     def test_malformed_watermark_rejected(self):
-        for invalid in (
-            "invalid",
-            AnchorHead(True, "a" * 64, self.initial.digest),
-            AnchorHead(42, "invalid", self.initial.digest),
-            AnchorHead(42, "a" * 64, "invalid"),
+        for invalid, message in (
+            ("invalid", "Invalid trusted watermark"),
+            (AnchorHead(True, "a" * 64, self.initial.digest), "Invalid watermark sequence"),
+            (AnchorHead(42, "invalid", self.initial.digest), "Invalid watermark root"),
+            (AnchorHead(42, "a" * 64, "invalid"), "Invalid watermark digest"),
         ):
             with self.subTest(watermark=invalid):
-                with self.assertRaises(AnchorError):
+                with self.assertRaisesRegex(AnchorError, message):
                     self.pinned(invalid).head()

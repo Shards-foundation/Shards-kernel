@@ -20,6 +20,9 @@ def test_pqc_extra_is_isolated():
         }
         if extra == "pqc":
             assert active == {"cryptography", "rfc8785"}
+        elif extra == "dev":
+            assert {"packaging", "rich"} <= active
+            assert "rfc8785" not in active
         elif extra:
             assert "rfc8785" not in active
         else:

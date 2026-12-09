@@ -16,14 +16,14 @@ class R2Tests(unittest.TestCase):
         self.t.setUp()
         self.addCleanup(self.t.doCleanups)
 
-    def schema_probe(self, sql):
+    def schema_probe(self, sql, message):
         a = self.t.bootstrap()
 
         with closing(sqlite3.connect(self.t.path)) as c:
             c.executescript(sql)
             c.commit()
 
-        with self.assertRaises(AnchorError):
+        with self.assertRaisesRegex(AnchorError, message):
             a.head()
 
     def test_view_substitution(self):
@@ -33,19 +33,19 @@ class R2Tests(unittest.TestCase):
             DROP TABLE checkpoints;
             CREATE VIEW checkpoints AS
                 SELECT * FROM backup;
-        """)
+        """, "Invalid authority storage object")
 
     def test_extra_column(self):
         self.schema_probe("""
             ALTER TABLE checkpoints ADD COLUMN extra TEXT;
-        """)
+        """, "Authority storage schema mismatch")
 
     def test_missing_schema_constraints(self):
         self.schema_probe("""
             ALTER TABLE checkpoints RENAME TO backup;
             CREATE TABLE checkpoints AS
                 SELECT * FROM backup;
-        """)
+        """, "Authority storage schema mismatch")
 
     def category(self, anchor, raw, policy, expected, cause):
         with self.assertRaises(AnchorError) as ctx:

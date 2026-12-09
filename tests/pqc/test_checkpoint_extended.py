@@ -99,6 +99,11 @@ class ExtendedTests(unittest.TestCase):
             self.verify()
 
     def test_numeric_boundaries(self):
+        for sequence in (0, 2**53 - 1):
+            with self.subTest(sequence=sequence):
+                self.envelope = self.fixture.make_checkpoint(sequence, "a" * 64, self.fixture.previous_digest)
+                self.assertEqual(self.verify()["sequence"], sequence)
+
         for value, error in (
             (True, "Invalid sequence"),
             (-1, "Invalid sequence"),

@@ -87,7 +87,7 @@ class TransitionTests(unittest.TestCase):
 
         policy = self.verify()
 
-        with self.assertRaises(LifecycleError):
+        with self.assertRaisesRegex(LifecycleError, "Compromised signing epoch"):
             policy.resolve(42)
 
     def test_wrong_predecessor(self):
@@ -95,33 +95,33 @@ class TransitionTests(unittest.TestCase):
             "sha384:" + "f" * 96
         )
 
-        with self.assertRaises(LifecycleError):
+        with self.assertRaisesRegex(LifecycleError, "Policy predecessor mismatch"):
             self.verify()
 
     def test_skipped_revision(self):
         self.candidate["revision"] = 2
 
-        with self.assertRaises(LifecycleError):
+        with self.assertRaisesRegex(LifecycleError, "Policy revision must advance exactly once"):
             self.verify()
 
     def test_previous_pin_mismatch(self):
-        with self.assertRaises(LifecycleError):
+        with self.assertRaisesRegex(LifecycleError, "Lifecycle policy pin mismatch"):
             self.verify(old_pin="sha384:" + "f" * 96)
 
     def test_candidate_pin_mismatch(self):
-        with self.assertRaises(LifecycleError):
+        with self.assertRaisesRegex(LifecycleError, "Lifecycle policy pin mismatch"):
             self.verify(new_pin="sha384:" + "f" * 96)
 
     def test_rotation_at_committed_sequence(self):
         self.candidate["epochs"][1]["start_sequence"] = 42
 
-        with self.assertRaises(LifecycleError):
+        with self.assertRaisesRegex(LifecycleError, "Retroactive signing-key rotation"):
             self.verify()
 
     def test_rotation_before_committed_sequence(self):
         self.candidate["epochs"][1]["start_sequence"] = 41
 
-        with self.assertRaises(LifecycleError):
+        with self.assertRaisesRegex(LifecycleError, "Retroactive signing-key rotation"):
             self.verify()
 
     def test_historical_key_replacement(self):
@@ -131,7 +131,7 @@ class TransitionTests(unittest.TestCase):
             )
         )
 
-        with self.assertRaises(LifecycleError):
+        with self.assertRaisesRegex(LifecycleError, "Historical epoch modification"):
             self.verify()
 
     def test_historical_boundary_rewrite(self):
@@ -140,7 +140,7 @@ class TransitionTests(unittest.TestCase):
 
         self.candidate["epochs"][1]["start_sequence"] = 101
 
-        with self.assertRaises(LifecycleError):
+        with self.assertRaisesRegex(LifecycleError, "Historical epoch modification"):
             self.verify()
 
     def test_historical_epoch_removal(self):
@@ -149,7 +149,7 @@ class TransitionTests(unittest.TestCase):
 
         self.candidate["epochs"].pop()
 
-        with self.assertRaises(LifecycleError):
+        with self.assertRaisesRegex(LifecycleError, "Invalid epoch count transition"):
             self.verify()
 
     def test_compromise_cannot_be_removed(self):
@@ -159,17 +159,17 @@ class TransitionTests(unittest.TestCase):
             fixtures.digest(self.previous)
         )
 
-        with self.assertRaises(LifecycleError):
+        with self.assertRaisesRegex(LifecycleError, "Compromise declaration rollback"):
             self.verify()
 
     def test_noop_revision_rejected(self):
         self.successor()
 
-        with self.assertRaises(LifecycleError):
+        with self.assertRaisesRegex(LifecycleError, "Policy transition has no lifecycle effect"):
             self.verify()
 
     def test_invalid_committed_sequence(self):
-        with self.assertRaises(LifecycleError):
+        with self.assertRaisesRegex(LifecycleError, "Invalid lifecycle integer"):
             self.verify(head=True)
 
     def test_multiple_new_epochs_rejected(self):
@@ -181,5 +181,5 @@ class TransitionTests(unittest.TestCase):
             ),
         })
 
-        with self.assertRaises(LifecycleError):
+        with self.assertRaisesRegex(LifecycleError, "Invalid epoch count transition"):
             self.verify()

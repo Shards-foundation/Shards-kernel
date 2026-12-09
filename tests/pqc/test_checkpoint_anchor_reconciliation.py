@@ -1,7 +1,11 @@
 import multiprocessing as mp
 import unittest
 
-from shards_kernel.distributed.pqc.checkpoint_anchor import AnchorError, AuthorityAnchor
+from shards_kernel.distributed.pqc.checkpoint_anchor import (
+    AnchorConfigurationError,
+    AnchorError,
+    AuthorityAnchor,
+)
 from shards_kernel.distributed.pqc.checkpoint_authority import verify_authority_checkpoint
 from shards_kernel.distributed.pqc.checkpoint_v3 import TrustConfigurationError
 
@@ -25,11 +29,11 @@ class ReconciliationTests(unittest.TestCase):
         )
 
     def test_invalid_trust_none(self):
-        with self.assertRaises(AnchorError):
+        with self.assertRaisesRegex(AnchorConfigurationError, "Invalid trusted pair container"):
             self.construct(None)
 
     def test_invalid_trust_sequence(self):
-        with self.assertRaises(AnchorError):
+        with self.assertRaisesRegex(AnchorConfigurationError, "Invalid trusted pair container"):
             self.construct(list(self.t.trust.items()))
 
     def test_revocation_policy_isolated(self):
@@ -107,7 +111,7 @@ class ReconciliationTests(unittest.TestCase):
                 p.join(5)
                 self.assertEqual(p.exitcode, 0)
 
-            print("Concurrent results:", results)
+            self.assertIn(("REJECTED", "Stale or conflicting authority head"), results)
 
             self.assertEqual(
                 sorted(r[0] for r in results),

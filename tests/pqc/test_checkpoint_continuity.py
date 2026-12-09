@@ -12,7 +12,11 @@ from cryptography.hazmat.primitives.asymmetric.mldsa import (
 )
 
 from shards_kernel.distributed.pqc.checkpoint_authority import verify_authority_checkpoint
-from shards_kernel.distributed.pqc.checkpoint_v3 import DOMAIN
+from shards_kernel.distributed.pqc.checkpoint_v3 import (
+    DOMAIN,
+    CheckpointAuthorityError,
+    CheckpointValidationError,
+)
 
 
 class ContinuityTests(unittest.TestCase):
@@ -93,26 +97,26 @@ class ContinuityTests(unittest.TestCase):
         )
 
     def test_wrong_trusted_predecessor(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(CheckpointAuthorityError, "Checkpoint continuity failure"):
             self.verify("sha384:" + "f" * 96)
 
     def test_signed_fork(self):
         self.envelope = self.make_checkpoint(
             42, "a" * 64, "sha384:" + "e" * 96
         )
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(CheckpointAuthorityError, "Checkpoint continuity failure"):
             self.verify(self.previous_digest)
 
     def test_tampered_link(self):
         self.envelope["payload"]["previous_digest"] = (
             "sha384:" + "d" * 96
         )
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(CheckpointValidationError, "Payload integrity failure"):
             self.verify(self.previous_digest)
 
     def test_missing_link(self):
         del self.envelope["payload"]["previous_digest"]
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(CheckpointValidationError, "Invalid object fields"):
             self.verify(self.previous_digest)
 
 

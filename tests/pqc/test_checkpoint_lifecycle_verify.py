@@ -10,7 +10,11 @@ from shards_kernel.distributed.pqc.checkpoint_lifecycle_verify import (
     verify_lifecycle_checkpoint,
 )
 from shards_kernel.distributed.pqc.checkpoint_link import verify_and_link
-from shards_kernel.distributed.pqc.checkpoint_v3 import DOMAIN
+from shards_kernel.distributed.pqc.checkpoint_v3 import (
+    DOMAIN,
+    CheckpointAuthorityError,
+    TrustConfigurationError,
+)
 
 from . import test_checkpoint_lifecycle as fixtures
 
@@ -83,6 +87,19 @@ class LifecycleCheckpointTests(unittest.TestCase):
             self.t.trust,
             **policy,
         )
+
+    def test_invalid_local_root_preserves_configuration_and_lifecycle_categories(self):
+        raw = self.checkpoint(99, "old", self.t.old)
+        with self.assertRaises(TrustConfigurationError) as raised:
+            self.verify(raw, 99, expected_root=None)
+        self.assertIsInstance(raised.exception, LifecycleError)
+        self.assertIsInstance(raised.exception.__cause__, TrustConfigurationError)
+
+    def test_valid_but_wrong_local_root_is_an_authority_rejection(self):
+        raw = self.checkpoint(99, "old", self.t.old)
+        with self.assertRaises(LifecycleError) as raised:
+            self.verify(raw, 99, expected_root="b" * 64)
+        self.assertIsInstance(raised.exception.__cause__, CheckpointAuthorityError)
 
     def test_historical_checkpoint(self):
         raw = self.checkpoint(99, "old", self.t.old)

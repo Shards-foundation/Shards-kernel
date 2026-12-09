@@ -35,7 +35,7 @@ The existing code (not this skill) is the enforcement layer. Prefer independent 
 From a fresh isolated checkout of the reviewed **SHA** (never assume branch tip has not advanced):
 
 ```bash
-python -m pip install -e ".[dev,crypto,mcp]"
+python -m pip install -e ".[dev,crypto,mcp,pqc]"
 python -m pytest -q tests/test_mcp_agent_relay.py
 python -m pytest -q tests/test_operator_process_restart.py
 python -m pytest -q tests/test_separate_issuer_process_e2e.py

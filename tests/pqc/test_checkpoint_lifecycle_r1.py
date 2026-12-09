@@ -22,7 +22,7 @@ class R1StorageTests(unittest.TestCase):
         self.t.setUp()
         self.addCleanup(self.t.doCleanups)
 
-    def assert_bounded_rejection(self, table, limit):
+    def assert_bounded_rejection(self, table, limit, message):
         original = sqlite3.connect
         observed = []
 
@@ -43,7 +43,7 @@ class R1StorageTests(unittest.TestCase):
             "shards_kernel.distributed.pqc.checkpoint_anchor.sqlite3.connect",
             side_effect=connect,
         ):
-            with self.assertRaises(AnchorError):
+            with self.assertRaisesRegex(AnchorError, message):
                 self.t.anchor.head()
 
         largest = max(observed, default=0)
@@ -57,11 +57,11 @@ class R1StorageTests(unittest.TestCase):
 
     def test_checkpoint_read_bounded(self):
         self.t.t.mutate("UPDATE checkpoints SET envelope=?", ("x" * 32768,))
-        self.assert_bounded_rejection("checkpoints", 16384)
+        self.assert_bounded_rejection("checkpoints", 16384, "Invalid stored checkpoint bounds")
 
     def test_policy_read_bounded(self):
         self.t.t.mutate("UPDATE lifecycle_policy SET envelope=?", ("x" * 300000,))
-        self.assert_bounded_rejection("lifecycle_policy", 262144)
+        self.assert_bounded_rejection("lifecycle_policy", 262144, "Invalid stored lifecycle bounds")
 
     def test_malformed_compare_token(self):
         class FalseComparison:
@@ -81,7 +81,7 @@ class R1StorageTests(unittest.TestCase):
             root="b"*64,
         )
 
-        with self.assertRaises(AnchorError):
+        with self.assertRaisesRegex(AnchorError, "Stale or conflicting authority head"):
             self.t.anchor.advance(
                 raw,
                 expected_head_digest=FalseComparison(),
