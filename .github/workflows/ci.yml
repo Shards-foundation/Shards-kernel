@@ -178,7 +178,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,crypto]"
+          pip install -e ".[dev,crypto,pqc]"
           pip install build
 
       - name: Install optional MCP SDK v2
@@ -314,9 +314,18 @@ jobs:
           "$wheel_venv/bin/python" -m pip install --upgrade pip
           wheel="$(find "$GITHUB_WORKSPACE/dist" -maxdepth 1 -type f -name 'shards_kernel-*.whl' -print -quit)"
           test -n "$wheel"
-          "$wheel_venv/bin/python" -m pip install "$wheel[crypto,mcp]"
-          "$wheel_venv/bin/python" -m pip check
           cd "$RUNNER_TEMP"
+          "$wheel_venv/bin/python" -m pip install --no-index "$wheel"
+          "$wheel_venv/bin/python" -I - <<'PY'
+          from importlib.util import find_spec
+          from shards_kernel.distributed import checkpoint, pqc
+
+          assert find_spec("rfc8785") is None
+          assert find_spec("cryptography") is None
+          PY
+          "$wheel_venv/bin/python" -m pip install "$wheel[crypto,mcp,pqc]"
+          "$wheel_venv/bin/python" -m pip check
+          "$wheel_venv/bin/python" -I -m unittest discover -s "$GITHUB_WORKSPACE/tests/pqc" -t "$GITHUB_WORKSPACE/tests"
           "$wheel_venv/bin/python" -c "import shards_kernel; from shards_kernel.api import StrictKernel; from implementations.storage import SQLiteAuditStorage; print('Installed wheel imports: OK')"
           "$wheel_venv/bin/shards-kernel" --version
           "$wheel_venv/bin/shards-kernel" demo --json
