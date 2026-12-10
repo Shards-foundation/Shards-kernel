@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import runpy
+import shutil
+import signal
 import sqlite3
+import subprocess
 import sys
+import tempfile
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -70,7 +77,16 @@ class _Audit:
             permit_max_executions=1,
         )
 
-    def outcome(self, request_id: str, permit_id: str, params: dict, *, allow: bool) -> None:
+    def outcome(
+        self,
+        request_id: str,
+        permit_id: str,
+        params: dict,
+        *,
+        allow: bool,
+        error: str | None = None,
+        denial_reasons: tuple[str, ...] = (),
+    ) -> None:
         self.ledger.append(
             request_id=request_id,
             actor="agent-alice",
@@ -81,10 +97,13 @@ class _Audit:
             ts_ms=self._tick(),
             tool_name=TOOL_NAME,
             params=params,
-            error=None if allow else "PROVIDER_NOT_APPLIED: rejected",
+            error=(None if allow else "PROVIDER_NOT_APPLIED: rejected")
+            if error is None
+            else error,
             audit_phase="outcome",
             permit_digest=permit_id,
             permit_verification="OUTCOME",
+            permit_denial_reasons=denial_reasons,
             permit_nonce="nonce-" + request_id,
             permit_issuer="operator",
             permit_subject="agent-alice",
@@ -260,6 +279,1324 @@ def test_reconcile_reports_audit_intent_without_journal_record(tmp_path):
     incident = report["audit_only_incidents"][0]
     assert incident["classification"] == rec.INCIDENT_JOURNAL_RECORD_MISSING
     assert incident["request_id"] == "req-lost"
+
+
+def test_pre_dispatch_denial_helper_is_strict():
+    assert rec._is_pre_dispatch_denial({"error": None}) is False
+    assert rec._is_pre_dispatch_denial({"error": "REPLAY_DETECTED"}) is False
+    assert (
+        rec._is_pre_dispatch_denial(
+            {"error": "REPLAY_DETECTED", "permit_denial_reasons": ("REPLAY_DETECTED",)}
+        )
+        is True
+    )
+    assert (
+        rec._is_pre_dispatch_denial(
+            {"error": "Tool execution failed: PERMIT_EXPIRED_BEFORE_DISPATCH"}
+        )
+        is True
+    )
+    assert (
+        rec._is_pre_dispatch_denial(
+            {"error": "Tool execution failed: Execution denied by hook: risk policy"}
+        )
+        is True
+    )
+    assert (
+        rec._is_pre_dispatch_denial(
+            {"error": "Tool execution failed: Unexpected error: PROVIDER_JOURNAL_UNAVAILABLE"}
+        )
+        is False
+    )
+
+
+def test_reconcile_classifies_pre_dispatch_denial_as_attention(tmp_path):
+    audit_path = tmp_path / "audit.sqlite3"
+    journal_path = tmp_path / "journal.sqlite3"
+    audit = _Audit(audit_path)
+    params = _params(21)
+    audit.intent("req-replay", "r" * 64, params)
+    audit.outcome(
+        "req-replay",
+        "r" * 64,
+        params,
+        allow=False,
+        error="REPLAY_DETECTED",
+        denial_reasons=("REPLAY_DETECTED",),
+    )
+    ProviderEffectJournal(str(journal_path))
+
+    report = rec.reconcile(audit_path, journal_path)
+
+    assert report["status"] == "ATTENTION"
+    assert report["audit_only_incidents"] == []
+    assert report["counts"] == {rec.PREDISPATCH_DENIED: 1}
+    [denied] = report["audit_only_pre_dispatch"]
+    assert denied["classification"] == rec.PREDISPATCH_DENIED
+    assert denied["request_id"] == "req-replay"
+    assert denied["outcome_error"] == "REPLAY_DETECTED"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "Tool execution failed: PERMIT_EXPIRED_BEFORE_DISPATCH",
+        "Tool execution failed: TIME_LIMIT_NOT_ENFORCEABLE: "
+        + "synchronous execution cannot enforce max_time_ms",
+        "Tool execution failed: Execution denied by hook: risk policy",
+        "Tool execution failed: Call budget exceeded: call_index=2 > max_calls=1",
+    ],
+)
+def test_reconcile_recognises_kernel_pre_dispatch_errors(tmp_path, error):
+    audit_path = tmp_path / "audit.sqlite3"
+    journal_path = tmp_path / "journal.sqlite3"
+    audit = _Audit(audit_path)
+    params = _params(22)
+    audit.intent("req-predispatch", "q" * 64, params)
+    audit.outcome("req-predispatch", "q" * 64, params, allow=False, error=error)
+    ProviderEffectJournal(str(journal_path))
+
+    report = rec.reconcile(audit_path, journal_path)
+
+    assert report["status"] == "ATTENTION"
+    assert report["counts"] == {rec.PREDISPATCH_DENIED: 1}
+    assert report["audit_only_incidents"] == []
+
+
+def test_reconcile_keeps_ambiguous_audit_only_intent_as_incident(tmp_path):
+    audit_path = tmp_path / "audit.sqlite3"
+    journal_path = tmp_path / "journal.sqlite3"
+    audit = _Audit(audit_path)
+    params = _params(23)
+    audit.intent("req-tool-error", "t" * 64, params)
+    audit.outcome(
+        "req-tool-error",
+        "t" * 64,
+        params,
+        allow=False,
+        error="Tool execution failed: Unexpected error: PROVIDER_JOURNAL_UNAVAILABLE",
+    )
+    ProviderEffectJournal(str(journal_path))
+
+    report = rec.reconcile(audit_path, journal_path)
+
+    assert report["status"] == "INCIDENT"
+    assert report["counts"] == {rec.INCIDENT_JOURNAL_RECORD_MISSING: 1}
+    assert report["audit_only_pre_dispatch"] == []
+
+
+def test_reconcile_keeps_allow_outcome_without_journal_as_incident(tmp_path):
+    audit_path = tmp_path / "audit.sqlite3"
+    journal_path = tmp_path / "journal.sqlite3"
+    audit = _Audit(audit_path)
+    params = _params(24)
+    audit.intent("req-effect-maybe", "u" * 64, params)
+    audit.outcome("req-effect-maybe", "u" * 64, params, allow=True)
+    ProviderEffectJournal(str(journal_path))
+
+    report = rec.reconcile(audit_path, journal_path)
+
+    assert report["status"] == "INCIDENT"
+    assert report["counts"] == {rec.INCIDENT_JOURNAL_RECORD_MISSING: 1}
+
+
+def test_reconcile_requires_every_matching_outcome_to_be_a_pre_dispatch_denial(tmp_path):
+    audit_path = tmp_path / "audit.sqlite3"
+    journal_path = tmp_path / "journal.sqlite3"
+    audit = _Audit(audit_path)
+    params = _params(25)
+    audit.intent("req-mixed", "v" * 64, params)
+    audit.outcome(
+        "req-mixed",
+        "v" * 64,
+        params,
+        allow=False,
+        error="REPLAY_DETECTED",
+        denial_reasons=("REPLAY_DETECTED",),
+    )
+    audit.outcome("req-mixed", "v" * 64, params, allow=True)
+    ProviderEffectJournal(str(journal_path))
+
+    report = rec.reconcile(audit_path, journal_path)
+
+    assert report["status"] == "INCIDENT"
+    assert report["counts"] == {rec.INCIDENT_JOURNAL_RECORD_MISSING: 1}
+
+
+def test_reconcile_requires_replay_reason_for_pre_dispatch_proof(tmp_path):
+    audit_path = tmp_path / "audit.sqlite3"
+    journal_path = tmp_path / "journal.sqlite3"
+    audit = _Audit(audit_path)
+    params = _params(26)
+    audit.intent("req-no-reason", "w" * 64, params)
+    audit.outcome("req-no-reason", "w" * 64, params, allow=False, error="REPLAY_DETECTED")
+    ProviderEffectJournal(str(journal_path))
+
+    report = rec.reconcile(audit_path, journal_path)
+
+    assert report["status"] == "INCIDENT"
+    assert report["counts"] == {rec.INCIDENT_JOURNAL_RECORD_MISSING: 1}
+
+
+def test_reconcile_does_not_use_an_outcome_before_its_intent_as_proof(tmp_path):
+    audit_path = tmp_path / "audit.sqlite3"
+    journal_path = tmp_path / "journal.sqlite3"
+    audit = _Audit(audit_path)
+    params = _params(28)
+    audit.outcome(
+        "req-before",
+        "y" * 64,
+        params,
+        allow=False,
+        error="REPLAY_DETECTED",
+        denial_reasons=("REPLAY_DETECTED",),
+    )
+    audit.intent("req-before", "y" * 64, params)
+    ProviderEffectJournal(str(journal_path))
+
+    report = rec.reconcile(audit_path, journal_path)
+
+    assert report["status"] == "INCIDENT"
+    assert report["counts"] == {rec.INCIDENT_JOURNAL_RECORD_MISSING: 1}
+    assert report["audit_only_pre_dispatch"] == []
+
+
+def test_reconcile_does_not_share_one_denial_across_repeated_same_binding_intents(tmp_path):
+    audit_path = tmp_path / "audit.sqlite3"
+    journal_path = tmp_path / "journal.sqlite3"
+    audit = _Audit(audit_path)
+    params = _params(29)
+    audit.intent("req-repeat", "z" * 64, params)
+    audit.intent("req-repeat", "z" * 64, params)
+    audit.outcome(
+        "req-repeat",
+        "z" * 64,
+        params,
+        allow=False,
+        error="REPLAY_DETECTED",
+        denial_reasons=("REPLAY_DETECTED",),
+    )
+    ProviderEffectJournal(str(journal_path))
+
+    report = rec.reconcile(audit_path, journal_path)
+
+    assert report["status"] == "INCIDENT"
+    assert report["counts"] == {
+        rec.PREDISPATCH_DENIED: 1,
+        rec.INCIDENT_JOURNAL_RECORD_MISSING: 1,
+    }
+    assert len(report["audit_only_pre_dispatch"]) == 1
+    assert len(report["audit_only_incidents"]) == 1
+
+
+def test_reconcile_does_not_apply_an_earlier_denial_to_a_later_intent(tmp_path):
+    audit_path = tmp_path / "audit.sqlite3"
+    journal_path = tmp_path / "journal.sqlite3"
+    audit = _Audit(audit_path)
+    params = _params(30)
+    audit.intent("req-same", "e" * 64, params)
+    audit.outcome(
+        "req-same",
+        "e" * 64,
+        params,
+        allow=False,
+        error="REPLAY_DETECTED",
+        denial_reasons=("REPLAY_DETECTED",),
+    )
+    audit.intent("req-same", "e" * 64, params)
+    ProviderEffectJournal(str(journal_path))
+
+    report = rec.reconcile(audit_path, journal_path)
+
+    assert report["status"] == "INCIDENT"
+    assert report["counts"] == {
+        rec.PREDISPATCH_DENIED: 1,
+        rec.INCIDENT_JOURNAL_RECORD_MISSING: 1,
+    }
+    [incident] = report["audit_only_incidents"]
+    assert incident["request_id"] == "req-same"
+
+
+def test_journal_backed_repeated_binding_is_effect_accounted(tmp_path):
+    """A surviving terminal row refers to one effect, not a new unmatched one.
+
+    Same-binding intents derive the same operation id, and a terminal journal
+    row blocks re-dispatch (``test_existing_label_is_idempotent_and_does_not_post``
+    proves the provider never sends a second POST). The repeated intent can
+    therefore only describe the already-recorded effect.
+    """
+    audit_path = tmp_path / "audit.sqlite3"
+    journal_path = tmp_path / "journal.sqlite3"
+    audit = _Audit(audit_path)
+    journal = ProviderEffectJournal(str(journal_path))
+    params = _params(31)
+    audit.intent("req-terminal", "t" * 64, params)
+    audit.intent("req-terminal", "t" * 64, params)
+    audit.outcome("req-terminal", "t" * 64, params, allow=True)
+    operation = _journal_record(
+        journal, "req-terminal", "t" * 64, params, SUCCEEDED
+    )
+
+    report = rec.reconcile(audit_path, journal_path)
+
+    assert report["status"] == "CLEAN"
+    [record] = report["records"]
+    assert record["operation_id"] == operation
+    assert record["classification"] == rec.COMPLETE_SUCCEEDED
+    assert report["audit_only_incidents"] == []
+    assert report["audit_only_pre_dispatch"] == []
+
+
+def test_journal_backed_interleaved_binding_stays_attention_when_open(tmp_path):
+    audit_path = tmp_path / "audit.sqlite3"
+    journal_path = tmp_path / "journal.sqlite3"
+    audit = _Audit(audit_path)
+    journal = ProviderEffectJournal(str(journal_path))
+    params = _params(32)
+    audit.intent("req-interleaved", "u" * 64, params)
+    audit.outcome("req-interleaved", "u" * 64, params, allow=True)
+    audit.intent("req-interleaved", "u" * 64, params)
+    operation = _journal_record(
+        journal, "req-interleaved", "u" * 64, params, INTENT
+    )
+
+    report = rec.reconcile(audit_path, journal_path)
+
+    assert report["status"] == "ATTENTION"
+    [record] = report["records"]
+    assert record["operation_id"] == operation
+    assert record["classification"] == rec.OPEN_OPERATION
+
+
+def test_journal_backed_not_applied_with_allow_outcome_is_incident(tmp_path):
+    audit_path = tmp_path / "audit.sqlite3"
+    journal_path = tmp_path / "journal.sqlite3"
+    audit = _Audit(audit_path)
+    journal = ProviderEffectJournal(str(journal_path))
+    params = _params(33)
+    audit.intent("req-not-applied", "v" * 64, params)
+    audit.intent("req-not-applied", "v" * 64, params)
+    audit.outcome("req-not-applied", "v" * 64, params, allow=True)
+    operation = _journal_record(
+        journal, "req-not-applied", "v" * 64, params, NOT_APPLIED
+    )
+
+    report = rec.reconcile(audit_path, journal_path)
+
+    assert report["status"] == "INCIDENT"
+    [record] = report["records"]
+    assert record["operation_id"] == operation
+    assert record["classification"] == rec.INCIDENT_OUTCOME_MISMATCH
+
+
+def test_audit_binding_requires_request_permit_and_params():
+    assert (
+        rec._audit_binding(
+            {"request_id": None, "permit_digest": "p", "params_hash": "h"}
+        )
+        is None
+    )
+    assert (
+        rec._audit_binding(
+            {"request_id": "r", "permit_digest": "", "params_hash": "h"}
+        )
+        is None
+    )
+    assert (
+        rec._audit_binding(
+            {"request_id": "r", "permit_digest": "p", "params_hash": None}
+        )
+        is None
+    )
+    assert rec._audit_binding(
+        {"request_id": "r", "permit_digest": "p", "params_hash": "h"}
+    ) == ("r", "p", "h")
+
+
+def test_pair_outcomes_ignores_orphans_and_other_tools():
+    entries = [
+        {
+            "audit_phase": "outcome",
+            "tool_name": rec.TOOL_NAME,
+            "request_id": "r",
+            "permit_digest": "p",
+            "params_hash": "h",
+        },
+        {
+            "audit_phase": "intent",
+            "tool_name": "other.tool",
+            "request_id": "r",
+            "permit_digest": "p",
+            "params_hash": "h",
+        },
+        {
+            "audit_phase": "outcome",
+            "tool_name": "other.tool",
+            "request_id": "r",
+            "permit_digest": "p",
+            "params_hash": "h",
+        },
+        {
+            "audit_phase": "halt",
+            "tool_name": rec.TOOL_NAME,
+            "request_id": "r",
+            "permit_digest": "p",
+            "params_hash": "h",
+        },
+    ]
+
+    assert rec._pair_outcomes_with_intents(entries) == {}
+
+
+def test_audit_only_intent_without_params_hash_is_ignored():
+    entries = [
+        {
+            "audit_phase": "intent",
+            "tool_name": rec.TOOL_NAME,
+            "request_id": "req-no-params",
+            "permit_digest": "p" * 64,
+            "params_hash": None,
+        }
+    ]
+
+    incidents, pre_dispatch = rec._audit_only_classifications(entries, set())
+
+    assert incidents == []
+    assert pre_dispatch == []
+
+
+def test_reconcile_attention_exit_code_is_snapshot_wide(tmp_path, capsys):
+    audit_path = tmp_path / "audit.sqlite3"
+    journal_path = tmp_path / "journal.sqlite3"
+    audit = _Audit(audit_path)
+    params = _params(27)
+    audit.intent("req-attention", "x" * 64, params)
+    audit.outcome(
+        "req-attention",
+        "x" * 64,
+        params,
+        allow=False,
+        error="REPLAY_DETECTED",
+        denial_reasons=("REPLAY_DETECTED",),
+    )
+    ProviderEffectJournal(str(journal_path))
+
+    assert rec.main(["--audit-db", str(audit_path), "--journal-db", str(journal_path)]) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "ATTENTION"
+
+
+def test_incident_runbook_uses_a_readable_working_copy_and_honest_exit_code():
+    doc = (
+        Path(__file__).resolve().parents[1]
+        / "docs/operations/GITHUB_ISSUE_LABEL_OPERATOR.md"
+    ).read_text(encoding="utf-8")
+
+    assert "sudo install -d -m 0700 /var/lib/shards-kernel/incident-<id>" not in doc
+    assert (
+        "sudo install -d -o root -g root -m 0700 /var/lib/shards-kernel/incident-<id>"
+        not in doc
+    )
+    assert "sudo mkdir -m 0700 /var/lib/shards-kernel-incident/incident-<id>" in doc
+    assert (
+        "sudo install -d -o root -g root -m 0700 /var/lib/shards-kernel-incident"
+        in doc
+    )
+    assert "sudo -u shards-kernel install -d -m 0700" not in doc
+    assert (
+        "sudo install -d -o root -g root -m 0711 /var/lib/shards-kernel-reconcile"
+        in doc
+    )
+    assert "reconcile-<id>" in doc
+
+    reconcile_section = doc.split("### 4. Correlate journal and audit, read-only", 1)[1]
+    reconcile_command = reconcile_section.split("```", 2)[1]
+    assert "sudo -u shards-kernel /opt/shards-kernel/.venv/bin/python" in reconcile_command
+    assert "/var/lib/shards-kernel/incident-<id>/audit.sqlite3" not in reconcile_command
+    assert "reconcile-<id>/audit.sqlite3" in reconcile_command
+    assert "/var/lib/shards-kernel-reconcile/reconcile-<id>/audit.sqlite3" in reconcile_command
+
+    assert "still exits `2` for the snapshot" in doc
+    assert "there is no per-record exit code" in doc
+    assert "exits `0` for the new operation" not in doc
+    assert "`PREDISPATCH_DENIED`" in doc
+
+
+_ROOT = (0, 0)
+_SERVICE = (65534, 65534)
+_FAKE_OPERATOR = (60002, 60002)
+
+
+def _p3_require_two_identities() -> None:
+    if shutil.which("bash") is None:
+        pytest.skip("bash is required for the runbook regression")
+    if os.geteuid() != 0:
+        if shutil.which("sudo") is None:
+            pytest.skip("an unprivileged sudo caller is required")
+        if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0:
+            pytest.skip("passwordless sudo is required for the runbook regression")
+    elif shutil.which("setpriv") is None:
+        pytest.skip("setpriv is required to model an unprivileged caller as root")
+
+
+def _p3_privileged(argv: list[str]) -> subprocess.CompletedProcess:
+    if os.geteuid() == 0:
+        return subprocess.run(argv, capture_output=True, text=True)
+    return subprocess.run(["sudo", "-n", *argv], capture_output=True, text=True)
+
+
+def _p3_as(uid: int, gid: int, argv: list[str]) -> subprocess.CompletedProcess:
+    if os.geteuid() == 0:
+        return subprocess.run(
+            [
+                "setpriv",
+                f"--reuid={uid}",
+                f"--regid={gid}",
+                "--clear-groups",
+                "--",
+                *argv,
+            ],
+            capture_output=True,
+            text=True,
+        )
+    return subprocess.run(
+        ["sudo", "-n", "-u", f"#{uid}", *argv], capture_output=True, text=True
+    )
+
+
+def _p3_shell_as_operator(script: str, *args: str) -> subprocess.CompletedProcess:
+    argv = ["bash", "-c", script, "_", *args]
+    env = {**os.environ, "LC_ALL": "C"}
+    if os.geteuid() == 0:
+        return subprocess.run(
+            [
+                "setpriv",
+                f"--reuid={_FAKE_OPERATOR[0]}",
+                f"--regid={_FAKE_OPERATOR[1]}",
+                "--clear-groups",
+                "--",
+                *argv,
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+    return subprocess.run(argv, capture_output=True, text=True, env=env)
+
+
+def _p3_expand_as_caller(operand: str) -> list[str]:
+    """Return the argv the unprivileged invoking shell would pass on."""
+    result = _p3_shell_as_operator('set -- $1; printf "%s\\n" "$@"', operand)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.splitlines()
+
+
+def _p3_run_as(
+    identity: tuple[int, int], argv: list[str]
+) -> subprocess.CompletedProcess:
+    """Execute argv as the identity the documented command elevates to."""
+    prefixed = ["env", "LC_ALL=C", *argv]
+    if os.geteuid() == 0:
+        if identity == _ROOT:
+            return subprocess.run(prefixed, capture_output=True, text=True)
+        return _p3_as(identity[0], identity[1], prefixed)
+    if identity == _ROOT:
+        return subprocess.run(
+            ["sudo", "-n", *prefixed], capture_output=True, text=True
+        )
+    return subprocess.run(
+        ["sudo", "-n", "-u", f"#{identity[0]}", *prefixed],
+        capture_output=True,
+        text=True,
+    )
+
+
+def _p3_install(src: Path, dst: Path, owner: tuple[int, int], mode: int) -> None:
+    if os.geteuid() == 0:
+        shutil.copyfile(src, dst)
+        os.chown(dst, *owner)
+        os.chmod(dst, mode)
+        return
+    result = _p3_privileged(
+        ["install", "-o", str(owner[0]), "-g", str(owner[1]), "-m", f"{mode:04o}", str(src), str(dst)]
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def _p3_make_dir(path: Path, owner: tuple[int, int], mode: int) -> None:
+    if os.geteuid() == 0:
+        path.mkdir(parents=True)
+        os.chown(path, *owner)
+        os.chmod(path, mode)
+        return
+    result = _p3_privileged(
+        ["install", "-d", "-o", str(owner[0]), "-g", str(owner[1]), "-m", f"{mode:04o}", str(path)]
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def _p3_doc_block(doc: str, *markers: str) -> str:
+    for block in re.findall(r"```bash\n(.*?)```", doc, re.S):
+        if all(marker in block for marker in markers):
+            return block
+    raise AssertionError(f"documented block not found: {markers}")
+
+
+def _p3_substitute_block(
+    block: str,
+    *,
+    evidence_base: Path,
+    live_base: Path,
+    reconcile_base: Path,
+    signed: Path,
+) -> str:
+    text = block.replace("/var/lib/shards-kernel-reconcile", str(reconcile_base))
+    text = text.replace("/var/lib/shards-kernel-incident", str(evidence_base))
+    text = text.replace("/var/lib/shards-kernel/github-operator", str(live_base))
+    text = text.replace("/etc/shards-kernel/github-operator.signed.json", str(signed))
+    text = text.replace("<id>", "test")
+    text = text.replace("shards-kernel:shards-kernel", "65534:65534")
+    text = text.replace("-u shards-kernel", "-u '#65534'")
+    return text.replace("sudo ", "sudo -n ")
+
+
+def _p3_run_operator(
+    script: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess:
+    merged = {**os.environ, "LC_ALL": "C"}
+    if env:
+        merged.update(env)
+    return subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        capture_output=True,
+        text=True,
+        env=merged,
+    )
+
+
+def _p3_stat(path: Path) -> tuple[int, int, int, int, int, int]:
+    result = _p3_privileged(["stat", "-c", "%u %g %a %i %s %Y", str(path)])
+    assert result.returncode == 0, result.stderr
+    uid, gid, mode, inode, size, mtime = result.stdout.split()
+    return int(uid), int(gid), int(mode, 8), int(inode), int(size), int(mtime)
+
+
+def _p3_group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _p3_stop_entrant(entrant: subprocess.Popen[str], go: Path) -> None:
+    """Release the shim pause and reap the whole entrant group with bounds."""
+    go.touch(exist_ok=True)
+    pgid = entrant.pid
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if entrant.poll() is not None and not _p3_group_exists(pgid):
+            break
+        time.sleep(0.05)
+    if _p3_group_exists(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            # The process group may already have exited.
+            pass
+    try:
+        entrant.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        entrant.kill()
+        try:
+            entrant.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            # Callers separately check for surviving processes.
+            pass
+    for pipe in (entrant.stdout, entrant.stderr):
+        if pipe is not None and not pipe.closed:
+            pipe.close()
+
+
+def _p3_assert_no_group(pgid: int) -> None:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if not _p3_group_exists(pgid):
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"orphan process remains in group {pgid}")
+
+
+def _p3_pids_containing(fragment: str) -> list[int]:
+    pids = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmd = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode(
+                errors="replace"
+            )
+        except OSError:
+            continue
+        if fragment in cmd:
+            pids.append(int(entry.name))
+    return pids
+
+
+
+def _p3_traversable_base() -> Path:
+    base = Path(tempfile.mkdtemp(prefix="shards-p3-"))
+    # The unprivileged service identity must traverse this temp root.
+    os.chmod(base, 0o711)  # nosec B103 - intentional traversal for UID 65534
+    return base
+
+
+def test_incident_runbook_snapshot_uses_explicit_filenames_from_an_unprivileged_shell():
+    """The preserved-snapshot commands must not rely on unprivileged globs.
+
+    The invoking shell is a different, unprivileged identity from the
+    root-only snapshot, so it cannot enumerate the 0700 directory. A glob
+    reaches the elevated command literally and fails with ENOENT.
+    """
+    _p3_require_two_identities()
+    doc = (
+        Path(__file__).resolve().parents[1]
+        / "docs/operations/GITHUB_ISSUE_LABEL_OPERATOR.md"
+    ).read_text(encoding="utf-8")
+    assert "incident-<id>/*" not in doc
+    assert "reconcile-<id>/*" not in doc
+    for name in (
+        "audit.sqlite3",
+        "provider-journal.sqlite3",
+        "github-operator.signed.json",
+    ):
+        assert f"/var/lib/shards-kernel-incident/incident-<id>/{name}" in doc
+
+    # pytest's tmp_path ancestors are 0700, which the service identity cannot
+    # traverse. Use a traversable base, as /var/lib/shards-kernel is on a host.
+    base = _p3_traversable_base()
+    snapshot = base / "incident-test"
+    audit = "audit.sqlite3"
+    journal = "provider-journal.sqlite3"
+    signed = "github-operator.signed.json"
+    snapshot_files = [
+        str(snapshot / audit),
+        str(snapshot / journal),
+        str(snapshot / signed),
+    ]
+    snapshot_sqlite = [str(snapshot / audit), str(snapshot / journal)]
+
+    sources = {}
+    for name in (audit, journal, signed):
+        source = base / f"source-{name}"
+        source.write_bytes(f"payload:{name}".encode())
+        sources[name] = source
+
+    try:
+        _p3_make_dir(snapshot, _ROOT, 0o700)
+        for name in (audit, journal, signed):
+            _p3_install(sources[name], snapshot / name, _ROOT, 0o400)
+
+        glob_cases = [
+            (_ROOT, ["chmod", "0400"], f"{snapshot}/*"),
+            (_ROOT, ["sha256sum"], f"{snapshot}/*.sqlite3"),
+        ]
+
+        # The invoking shell cannot expand the pattern, so the literal operand
+        # reaches the elevated command and that command fails ENOENT.
+        for identity, prefix, operand in glob_cases:
+            expanded = _p3_expand_as_caller(operand)
+            assert expanded == [operand], (operand, expanded)
+            result = _p3_run_as(identity, [*prefix, *expanded])
+            assert result.returncode != 0, (identity, prefix, operand)
+            assert "No such file or directory" in (
+                result.stderr + result.stdout
+            ), (prefix, operand, result.stderr)
+
+        # Where a real unprivileged sudo caller exists, run the exact
+        # documented command through that caller shell as well.
+        if os.geteuid() != 0:
+            for _identity, prefix, operand in glob_cases:
+                command = " ".join([*prefix, operand])
+                script = f"sudo -n env LC_ALL=C {command}"
+                result = _p3_shell_as_operator(script)
+                assert result.returncode != 0, script
+                assert "No such file or directory" in (
+                    result.stderr + result.stdout
+                ), (script, result.stderr)
+
+        assert _p3_privileged(["chmod", "0400", *snapshot_files]).returncode == 0
+        hashes = _p3_privileged(["sha256sum", *snapshot_sqlite])
+        assert hashes.returncode == 0, hashes.stderr
+        assert len(hashes.stdout.splitlines()) == 2
+
+        def _owner_and_mode(path: Path) -> tuple[int, int, int]:
+            result = _p3_privileged(["stat", "-c", "%u %g %a", str(path)])
+            assert result.returncode == 0, result.stderr
+            uid, gid, mode = result.stdout.split()
+            return int(uid), int(gid), int(mode, 8)
+
+        assert _owner_and_mode(snapshot) == (*_ROOT, 0o700)
+        for name in (audit, journal, signed):
+            assert _owner_and_mode(snapshot / name) == (*_ROOT, 0o400)
+    finally:
+        _p3_privileged(["rm", "-rf", str(base)])
+
+
+def test_incident_runbook_preservation_refuses_a_reused_incident_id():
+    """Re-running the preservation block must not overwrite existing evidence."""
+    _p3_require_two_identities()
+    doc = (
+        Path(__file__).resolve().parents[1]
+        / "docs/operations/GITHUB_ISSUE_LABEL_OPERATOR.md"
+    ).read_text(encoding="utf-8")
+    block = _p3_doc_block(doc, "incident-<id>", "sqlite3", ".backup", "chmod 0400")
+    assert (
+        "sudo install -d -o root -g root -m 0700 /var/lib/shards-kernel/incident-<id>"
+        not in doc
+    )
+    assert "sudo mkdir -m 0700 /var/lib/shards-kernel-incident/incident-<id>" in block
+    assert "set -euo pipefail" in block
+
+    base = _p3_traversable_base()
+    evidence = base / "evidence"
+    live = base / "live"
+    reconcile = base / "reconcile"
+    signed = base / "github-operator.signed.json"
+    incident = evidence / "incident-test"
+
+    live.mkdir()
+    for name in ("audit.sqlite3", "provider-journal.sqlite3"):
+        connection = sqlite3.connect(str(live / name))
+        connection.execute("CREATE TABLE evidence (v TEXT)")
+        connection.execute("INSERT INTO evidence VALUES (?)", (name,))
+        connection.commit()
+        connection.close()
+    signed.write_bytes(b"SIGNED-POLICY")
+
+    # The sandbox has no sqlite3 CLI. Provide a compatible .backup shim over
+    # the Python backup API so the documented block runs unchanged otherwise.
+    shim = base / "sqlite3"
+    shim.write_text(
+        f"#!{sys.executable}\n"
+        "import sqlite3, sys\n"
+        "src, cmd = sys.argv[1], sys.argv[2]\n"
+        "if not cmd.startswith('.backup '):\n"
+        "    raise SystemExit('unsupported sqlite3 command')\n"
+        "dst = cmd[len('.backup '):].strip().strip(\"'\")\n"
+        "s = sqlite3.connect(src)\n"
+        "d = sqlite3.connect(dst)\n"
+        "with d:\n"
+        "    s.backup(d)\n"
+        "d.close()\n"
+        "s.close()\n"
+    )
+    shim.chmod(0o755)
+
+    script = _p3_substitute_block(
+        block,
+        evidence_base=evidence,
+        live_base=live,
+        reconcile_base=reconcile,
+        signed=signed,
+    )
+    script = "\n".join(
+        line for line in script.splitlines() if "systemctl" not in line
+    )
+    script = script.replace("sudo -n sqlite3", f"sudo -n {shim}")
+
+    def _rows(path: Path) -> str:
+        code = (
+            "import sqlite3, sys; "
+            "c = sqlite3.connect(sys.argv[1]); "
+            "print(c.execute('SELECT v FROM evidence').fetchall()); "
+            "c.close()"
+        )
+        result = _p3_privileged([sys.executable, "-c", code, str(path)])
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    live_hashes = {
+        name: _p3_privileged(["sha256sum", str(live / name)]).stdout
+        for name in ("audit.sqlite3", "provider-journal.sqlite3")
+    }
+    signed_hash = _p3_privileged(["sha256sum", str(signed)]).stdout
+
+    try:
+        first = _p3_run_operator(script)
+        assert first.returncode == 0, first.stderr
+
+        assert _p3_stat(incident)[:3] == (*_ROOT, 0o700)
+        for name in (
+            "audit.sqlite3",
+            "provider-journal.sqlite3",
+            "github-operator.signed.json",
+        ):
+            assert _p3_stat(incident / name)[:3] == (*_ROOT, 0o400)
+        for name in ("audit.sqlite3", "provider-journal.sqlite3"):
+            assert _rows(incident / name) == _rows(live / name)
+        assert (
+            _p3_privileged(
+                ["cmp", str(signed), str(incident / "github-operator.signed.json")]
+            ).returncode
+            == 0
+        )
+
+        before = {
+            name: (
+                _p3_stat(incident / name),
+                _p3_privileged(["sha256sum", str(incident / name)]).stdout,
+            )
+            for name in (
+                "audit.sqlite3",
+                "provider-journal.sqlite3",
+                "github-operator.signed.json",
+            )
+        }
+        before_dir = _p3_stat(incident)
+
+        second = _p3_run_operator(script)
+        assert second.returncode != 0, "a reused incident id must fail closed"
+        assert "File exists" in second.stderr, second.stderr
+
+        assert _p3_stat(incident) == before_dir
+        for name, (stat_before, hash_before) in before.items():
+            assert _p3_stat(incident / name) == stat_before
+            assert (
+                _p3_privileged(["sha256sum", str(incident / name)]).stdout
+                == hash_before
+            )
+        for name, digest in live_hashes.items():
+            assert _p3_privileged(["sha256sum", str(live / name)]).stdout == digest
+        assert _p3_privileged(["sha256sum", str(signed)]).stdout == signed_hash
+    finally:
+        _p3_privileged(["rm", "-rf", str(base)])
+
+
+def test_incident_runbook_working_copy_stages_in_root_controlled_tree():
+    """Execute the documented working-copy commands and verify the handoff."""
+    _p3_require_two_identities()
+    doc = (
+        Path(__file__).resolve().parents[1]
+        / "docs/operations/GITHUB_ISSUE_LABEL_OPERATOR.md"
+    ).read_text(encoding="utf-8")
+
+    assert "/var/lib/shards-kernel/github-operator/reconcile-<id>" not in doc
+    block = _p3_doc_block(doc, "reconcile-<id>", "install -d", "sudo cp", "sudo mv")
+    for required in (
+        "set -euo pipefail",
+        "sudo test ! -L /var/lib/shards-kernel-reconcile",
+        "sudo install -d -o root -g root -m 0711 /var/lib/shards-kernel-reconcile",
+        "sudo test ! -e /var/lib/shards-kernel-reconcile/reconcile-<id>",
+        "sudo test ! -L /var/lib/shards-kernel-reconcile/reconcile-<id>",
+        "sudo test ! -e /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging",
+        "sudo test ! -L /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging",
+        "sudo mkdir -m 0700 /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging",
+        "sudo chown root:root /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging",
+        ".reconcile-<id>.staging",
+        "sudo mv -T",
+    ):
+        assert required in block, required
+
+    base = _p3_traversable_base()
+    evidence = base / "evidence"
+    live = base / "live"
+    reconcile = base / "reconcile"
+    snapshot = evidence / "incident-test"
+    work = reconcile / "reconcile-test"
+    audit = "audit.sqlite3"
+    journal = "provider-journal.sqlite3"
+    signed = "github-operator.signed.json"
+
+    sources = {}
+    for name in (audit, journal, signed):
+        source = base / f"source-{name}"
+        source.write_bytes(f"payload:{name}".encode())
+        sources[name] = source
+
+    try:
+        _p3_make_dir(snapshot, _ROOT, 0o700)
+        for name in (audit, journal, signed):
+            _p3_install(sources[name], snapshot / name, _ROOT, 0o400)
+
+        result = _p3_run_operator(
+            _p3_substitute_block(
+                block,
+                evidence_base=evidence,
+                live_base=live,
+                reconcile_base=reconcile,
+                signed=signed,
+            )
+        )
+        assert result.returncode == 0, result.stderr
+
+        assert _p3_stat(work)[:3] == (*_SERVICE, 0o700)
+        for name in (audit, journal):
+            assert _p3_stat(work / name)[:3] == (*_SERVICE, 0o600)
+
+        checksum_block = _p3_doc_block(doc, "sha256sum", "reconcile-<id>")
+        checksums = _p3_run_operator(
+            _p3_substitute_block(
+                checksum_block,
+                evidence_base=evidence,
+                live_base=live,
+                reconcile_base=reconcile,
+                signed=signed,
+            )
+        )
+        assert checksums.returncode == 0, checksums.stderr
+        hashes = [
+            line.split()[0] for line in checksums.stdout.splitlines() if line.strip()
+        ]
+        assert len(hashes) == 4, checksums.stdout
+        assert hashes[:2] == hashes[2:]
+    finally:
+        _p3_privileged(["rm", "-rf", str(base)])
+
+
+def test_incident_runbook_working_copy_refuses_pre_existing_symlink():
+    """The documented recipe must refuse a pre-existing unsafe destination.
+
+    The old cp-into-service-owned-directory form is exercised as a control to
+    show that a service-planted symlink changes a root-owned sentinel; the new
+    recipe refuses the path before any copy and leaves the sentinel unchanged.
+    """
+    _p3_require_two_identities()
+    doc = (
+        Path(__file__).resolve().parents[1]
+        / "docs/operations/GITHUB_ISSUE_LABEL_OPERATOR.md"
+    ).read_text(encoding="utf-8")
+    block = _p3_doc_block(doc, "reconcile-<id>", "install -d", "sudo cp", "sudo mv")
+
+    base = _p3_traversable_base()
+    evidence = base / "evidence"
+    live = base / "live"
+    reconcile = base / "reconcile"
+    signed = base / "signed.json"
+    snapshot = evidence / "incident-test"
+    final = reconcile / "reconcile-test"
+    staging = reconcile / ".reconcile-test.staging"
+    audit = "audit.sqlite3"
+    journal = "provider-journal.sqlite3"
+
+    sentinel = base / "sentinel"
+    sentinel.write_bytes(b"SENTINEL-ORIGINAL")
+    _p3_privileged(["chown", "0:0", str(sentinel)])
+    _p3_privileged(["chmod", "0600", str(sentinel)])
+    before_stat = _p3_stat(sentinel)
+    before_content = _p3_privileged(["cat", str(sentinel)]).stdout
+
+    try:
+        _p3_make_dir(snapshot, _ROOT, 0o700)
+        for name in (audit, journal):
+            source = base / f"source-{name}"
+            source.write_bytes(f"payload:{name}".encode())
+            _p3_install(source, snapshot / name, _ROOT, 0o400)
+        _p3_make_dir(reconcile, _ROOT, 0o711)
+
+        # Model an unsafe pre-existing destination. The service cannot write
+        # the root-owned parent, so root creates the symlink; the point is
+        # that the documented checks must refuse it before any copy.
+        created = _p3_privileged(["ln", "-s", str(sentinel), str(final)])
+        assert created.returncode == 0, created.stderr
+
+        result = _p3_run_operator(
+            _p3_substitute_block(
+                block,
+                evidence_base=evidence,
+                live_base=live,
+                reconcile_base=reconcile,
+                signed=signed,
+            )
+        )
+        assert result.returncode != 0, "the recipe must refuse a pre-existing path"
+        # The block acquires the staging directory before the destination
+        # re-check, so a root-owned staging directory may remain. It must be
+        # outside the handed-off tree and must not be nested in it.
+        assert staging.exists()
+        assert _p3_stat(staging)[:3] == (*_ROOT, 0o700)
+        assert final.is_symlink()
+        assert (
+            _p3_privileged(["test", "!", "-e", str(final / staging.name)]).returncode
+            == 0
+        )
+        assert _p3_stat(sentinel) == before_stat
+        assert _p3_privileged(["cat", str(sentinel)]).stdout == before_content
+
+        # Control: the old cp-into-service-owned-directory form follows the
+        # symlink and changes a disposable root-owned sentinel.
+        old_sentinel = base / "old-sentinel"
+        old_sentinel.write_bytes(b"OLD-SENTINEL")
+        _p3_privileged(["chown", "0:0", str(old_sentinel)])
+        _p3_privileged(["chmod", "0600", str(old_sentinel)])
+        vulnerable = base / "vulnerable"
+        _p3_make_dir(vulnerable, _SERVICE, 0o700)
+        linked = _p3_as(
+            _SERVICE[0],
+            _SERVICE[1],
+            ["ln", "-s", str(old_sentinel), str(vulnerable / audit)],
+        )
+        assert linked.returncode == 0, linked.stderr
+        copied = _p3_privileged(
+            ["cp", str(snapshot / audit), str(vulnerable) + "/"]
+        )
+        assert copied.returncode == 0, copied.stderr
+        assert _p3_privileged(["cat", str(old_sentinel)]).stdout != "OLD-SENTINEL"
+    finally:
+        _p3_privileged(["rm", "-rf", str(base)])
+
+
+def test_incident_runbook_working_copy_rejects_a_delayed_entrant():
+    """A delayed same-ID invocation must not nest its staging tree in the final.
+
+    The entrant pauses immediately before the exclusive staging mkdir. The
+    publisher then runs the whole documented block and hands the final
+    directory to the service. The entrant resumes, its mkdir now succeeds
+    because the staging path was renamed, and the post-mkdir destination
+    re-check must stop it before mv.
+    """
+    _p3_require_two_identities()
+    doc = (
+        Path(__file__).resolve().parents[1]
+        / "docs/operations/GITHUB_ISSUE_LABEL_OPERATOR.md"
+    ).read_text(encoding="utf-8")
+    block = _p3_doc_block(doc, "reconcile-<id>", "install -d", "sudo cp", "sudo mv")
+
+    base = _p3_traversable_base()
+    evidence = base / "evidence"
+    live = base / "live"
+    reconcile = base / "reconcile"
+    signed = base / "signed.json"
+    snapshot = evidence / "incident-test"
+    final = reconcile / "reconcile-test"
+    staging = reconcile / ".reconcile-test.staging"
+    audit = "audit.sqlite3"
+    journal = "provider-journal.sqlite3"
+
+    sources = {}
+    for name in (audit, journal):
+        source = base / f"source-{name}"
+        source.write_bytes(f"payload:{name}".encode())
+        sources[name] = source
+
+    script = _p3_substitute_block(
+        block,
+        evidence_base=evidence,
+        live_base=live,
+        reconcile_base=reconcile,
+        signed=signed,
+    )
+
+    shim_dir = base / "bin"
+    shim_dir.mkdir()
+    real_sudo = shutil.which("sudo")
+    assert real_sudo is not None
+    shim = shim_dir / "sudo"
+    shim.write_text(
+        "#!/bin/bash\n"
+        'if [[ "$*" == *"mkdir"*"$PAUSE_STAGING"* && ! -e "$PAUSE_READY" ]]; then\n'
+        '    : > "$PAUSE_READY"\n'
+        '    while [ ! -e "$PAUSE_GO" ]; do sleep 0.05; done\n'
+        "fi\n"
+        f'exec {real_sudo} "$@"\n'
+    )
+    shim.chmod(0o755)
+
+    ready = base / "entrant-ready"
+    go = base / "entrant-go"
+    entrant = None
+    pgid = None
+
+    try:
+        _p3_make_dir(snapshot, _ROOT, 0o700)
+        for name in (audit, journal):
+            _p3_install(sources[name], snapshot / name, _ROOT, 0o400)
+
+        evidence_before = {
+            name: (
+                _p3_stat(snapshot / name),
+                _p3_privileged(["sha256sum", str(snapshot / name)]).stdout,
+            )
+            for name in (audit, journal)
+        }
+
+        entrant = subprocess.Popen(
+            ["bash", "-euo", "pipefail", "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+            env={
+                **os.environ,
+                "LC_ALL": "C",
+                "PATH": f"{shim_dir}:{os.environ['PATH']}",
+                "PAUSE_STAGING": str(staging),
+                "PAUSE_READY": str(ready),
+                "PAUSE_GO": str(go),
+            },
+        )
+        pgid = entrant.pid
+
+        deadline = time.monotonic() + 15
+        while not ready.exists():
+            if entrant.poll() is not None or time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        assert ready.exists(), (
+            entrant.stderr.read()
+            if entrant.poll() is not None
+            else "entrant did not pause"
+        )
+
+        publisher = _p3_run_operator(script)
+        assert publisher.returncode == 0, publisher.stderr
+        final_stat = _p3_stat(final)
+        assert sorted(
+            _p3_privileged(["ls", "-1A", str(final)]).stdout.split()
+        ) == [audit, journal]
+
+        go.touch()
+        out, err = entrant.communicate(timeout=30)
+        assert entrant.returncode != 0, (out, err)
+
+        assert (
+            _p3_privileged(["test", "!", "-e", str(final / staging.name)]).returncode
+            == 0
+        )
+        assert _p3_stat(final) == final_stat
+        assert sorted(
+            _p3_privileged(["ls", "-1A", str(final)]).stdout.split()
+        ) == [audit, journal]
+        assert _p3_stat(final)[:3] == (*_SERVICE, 0o700)
+        for name in (audit, journal):
+            assert _p3_stat(final / name)[:3] == (*_SERVICE, 0o600)
+            assert (
+                _p3_privileged(["sha256sum", str(final / name)]).stdout.split()[0]
+                == _p3_privileged(["sha256sum", str(snapshot / name)]).stdout.split()[0]
+            )
+
+        # The entrant's failed staging directory is root-owned, outside final.
+        assert staging.exists()
+        assert _p3_stat(staging)[:3] == (*_ROOT, 0o700)
+
+        for name, (stat_before, hash_before) in evidence_before.items():
+            assert _p3_stat(snapshot / name) == stat_before
+            assert (
+                _p3_privileged(["sha256sum", str(snapshot / name)]).stdout
+                == hash_before
+            )
+    finally:
+        if entrant is not None:
+            _p3_stop_entrant(entrant, go)
+        if pgid is not None:
+            _p3_assert_no_group(pgid)
+            assert _p3_pids_containing(str(shim)) == []
+        _p3_privileged(["rm", "-rf", str(base)])
+
+
+def test_incident_runbook_delayed_entrant_cleanup_is_bounded():
+    """A publisher failure before the pause is released must not hang cleanup."""
+    _p3_require_two_identities()
+    doc = (
+        Path(__file__).resolve().parents[1]
+        / "docs/operations/GITHUB_ISSUE_LABEL_OPERATOR.md"
+    ).read_text(encoding="utf-8")
+    block = _p3_doc_block(doc, "reconcile-<id>", "install -d", "sudo cp", "sudo mv")
+
+    base = _p3_traversable_base()
+    evidence = base / "evidence"
+    live = base / "live"
+    reconcile = base / "reconcile"
+    signed = base / "signed.json"
+    snapshot = evidence / "incident-test"
+    final = reconcile / "reconcile-test"
+    staging = reconcile / ".reconcile-test.staging"
+    audit = "audit.sqlite3"
+    journal = "provider-journal.sqlite3"
+
+    sources = {}
+    for name in (audit, journal):
+        source = base / f"source-{name}"
+        source.write_bytes(f"payload:{name}".encode())
+        sources[name] = source
+
+    script = _p3_substitute_block(
+        block,
+        evidence_base=evidence,
+        live_base=live,
+        reconcile_base=reconcile,
+        signed=signed,
+    )
+
+    shim_dir = base / "bin"
+    shim_dir.mkdir()
+    real_sudo = shutil.which("sudo")
+    assert real_sudo is not None
+    shim = shim_dir / "sudo"
+    shim.write_text(
+        "#!/bin/bash\n"
+        'if [[ "$*" == *"mkdir"*"$PAUSE_STAGING"* && ! -e "$PAUSE_READY" ]]; then\n'
+        '    : > "$PAUSE_READY"\n'
+        '    while [ ! -e "$PAUSE_GO" ]; do sleep 0.05; done\n'
+        "fi\n"
+        f'exec {real_sudo} "$@"\n'
+    )
+    shim.chmod(0o755)
+
+    ready = base / "entrant-ready"
+    go = base / "entrant-go"
+    entrant = None
+    pgid = None
+
+    try:
+        _p3_make_dir(snapshot, _ROOT, 0o700)
+        for name in (audit, journal):
+            _p3_install(sources[name], snapshot / name, _ROOT, 0o400)
+
+        entrant = subprocess.Popen(
+            ["bash", "-euo", "pipefail", "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+            env={
+                **os.environ,
+                "LC_ALL": "C",
+                "PATH": f"{shim_dir}:{os.environ['PATH']}",
+                "PAUSE_STAGING": str(staging),
+                "PAUSE_READY": str(ready),
+                "PAUSE_GO": str(go),
+            },
+        )
+        pgid = entrant.pid
+
+        deadline = time.monotonic() + 15
+        while not ready.exists():
+            if entrant.poll() is not None or time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        assert ready.exists(), (
+            entrant.stderr.read()
+            if entrant.poll() is not None
+            else "entrant did not pause"
+        )
+
+        # Force the publisher to fail before the pause is released.
+        _p3_make_dir(final, _ROOT, 0o700)
+        publisher = _p3_run_operator(script)
+        assert publisher.returncode != 0
+
+        started = time.monotonic()
+        _p3_stop_entrant(entrant, go)
+        elapsed = time.monotonic() - started
+        assert elapsed < 15
+        _p3_assert_no_group(pgid)
+        assert _p3_pids_containing(str(shim)) == []
+    finally:
+        if entrant is not None:
+            _p3_stop_entrant(entrant, go)
+        if pgid is not None:
+            _p3_assert_no_group(pgid)
+        _p3_privileged(["rm", "-rf", str(base)])
 
 
 def test_reconcile_flags_operation_binding_mismatch(tmp_path):
