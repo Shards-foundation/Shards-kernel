@@ -1,0 +1,78 @@
+MISSION: SHARDS-PQC-005-R3-ACCEPTANCE
+DATE: 2026-12-09
+REVIEWER: Codex CLI 0.175.0
+MODEL: GPT-6.2 Astra xhigh
+
+PROVENANCE:
+Acceptance record transcribed from the Codex report
+supplied by the operator in ChatGPT.
+This is not the original raw session transcript.
+
+VERDICT: APPROVE
+SCOPE: Experimental offline candidate
+PRODUCTION INTEGRATION: HOLD
+
+CANDIDATE:
+ /home/ubuntu/workspaces/shards-pqc-005-r3
+
+MANIFEST SHA256:
+0913069792cd2224319aeab6a4e523cf784dc4b6491bcdc9dfc77fca5470ef0a
+
+INTEGRITY:
+97/97 files verified before and after execution.
+Final inventory matched exactly 97 regular files.
+Historical revision manifests verified.
+89 of 90 R2 files remained byte-identical.
+All six R3 evidence manifest entries verified.
+
+INDEPENDENT EXECUTION:
+Full regression: 197/197 PASS in 2.338 seconds.
+Focused remediation: 8/8 PASS in 0.118 seconds.
+Focused tests are included in the regression count.
+Both completed commands exited successfully.
+Concurrent writers: one commit, one stale-head rejection.
+Largest checkpoint transfer: 7591 bytes.
+Largest policy transfer: 133 bytes.
+
+ENVIRONMENT:
+CPython 3.12.3
+Architecture: aarch64
+SQLite 3.45.1
+Cryptography OpenSSL 4.0.3
+cffi 2.1.1
+cryptography 50.0.2
+pycparser 3.12
+rfc8785 0.1.4
+
+EXECUTION BOUNDARY:
+Initial read-only run blocked 91 file-backed tests.
+Private temporary fixture storage resolved all errors.
+Candidate and historical evidence remained read-only.
+Networking was isolated during the successful test run.
+
+FINDINGS:
+R2 policy-cardinality finding: CLOSED.
+All eight focused remediation tests passed.
+Earlier storage bounds, governance snapshot and
+exact-string head-token controls remain present.
+
+bootstrap_digest constructor validation:
+Optional hardening, not a confirmed contract violation
+within the declared trusted-configuration boundary.
+
+No acceptance-blocking defect remains open
+within the declared experimental scope.
+
+LIMITATIONS:
+Peak process memory remains unqualified.
+Physical power-loss durability remains unqualified.
+Production scaling remains unqualified.
+Historical RED receipt hash verified but not rerun.
+Rollback detection requires independently retained
+current pins and watermarks.
+Local commitment and external pin advancement remain
+separate operations with documented ambiguity.
+
+FINAL DISPOSITION:
+Experimental acceptance: APPROVE.
+Production integration: HOLD.

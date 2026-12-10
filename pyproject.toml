@@ -53,20 +53,24 @@ tui = ["textual>=8.2,<9"]
 # Official MCP SDK v2 is optional; the minimum Python is already >=3.11.
 mcp = ["mcp>=2.2,<3"]
 crypto = ["cryptography>=43,<51"]
+# Experimental hybrid checkpoints, using the two direct R3 review dependencies.
+pqc = ["cryptography==50.0.2", "rfc8785==0.1.4"]
 # Opt-in shared PostgreSQL accounting; no database connection by default.
 postgres = ["psycopg[binary]>=3.2,<4"]
 # Test and lint tools only. The installed runtime package has no dependencies.
 dev = [
     "textual>=8.2,<9",  # Exercise the optional terminal UI on every CI Python version.
-    "pytest>=7",
-    "pytest-cov>=4",
+    "pytest>=9.2.0",
+    "rich",  # Imported directly by terminal rendering tests.
+    "packaging",  # Distribution metadata and PEP 508 marker tests.
+    "pytest-cov>=7.1.0",
     "defusedxml>=0.7.1,<1",  # Safe JUnit parsing for acceptance report tests.
     "cryptography>=43,<51",  # Optional crypto path is exercised by the full test suite.
     "hypothesis>=6",
-    "ruff==0.17.3",
+    "ruff==0.17.4",
     # Optional adapter servers exercised by tests. Not runtime dependencies.
     "flask>=2,<4",
-    "fastapi>=0.100,<0.163",
+    "fastapi>=0.162.5,<0.163",
     "httpx>=0.24,<1",
 ]
 
