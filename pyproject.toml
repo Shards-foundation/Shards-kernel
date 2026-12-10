@@ -71,7 +71,7 @@ dev = [
     # Optional adapter servers exercised by tests. Not runtime dependencies.
     "flask>=2,<4",
     "fastapi>=0.162.5,<0.163",
-    "httpx>=0.24,<1",
+    "httpx>=0.29.0,<1",
 ]
 
 [tool.setuptools.dynamic]
