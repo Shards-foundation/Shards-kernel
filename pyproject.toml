@@ -56,7 +56,7 @@ crypto = ["cryptography>=43,<51"]
 # Experimental hybrid checkpoints, using the two direct R3 review dependencies.
 pqc = ["cryptography==50.0.2", "rfc8785==0.1.4"]
 # Opt-in shared PostgreSQL accounting; no database connection by default.
-postgres = ["psycopg[binary]>=3.2,<4"]
+postgres = ["psycopg[binary]>=3.3.9,<4"]
 # Test and lint tools only. The installed runtime package has no dependencies.
 dev = [
     "textual>=8.2,<9",  # Exercise the optional terminal UI on every CI Python version.
