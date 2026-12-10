@@ -70,7 +70,7 @@ dev = [
     "ruff==0.17.4",
     # Optional adapter servers exercised by tests. Not runtime dependencies.
     "flask>=2,<4",
-    "fastapi>=0.162.5,<0.163",
+    "fastapi>=0.165.2,<0.166",
     "httpx>=0.24,<1",
 ]
 
