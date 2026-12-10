@@ -36,7 +36,7 @@ import stat
 import sys
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Optional, cast
+from typing import Any, cast
 from urllib.parse import quote
 
 from shards_kernel.audit.replay import replay_and_verify
@@ -164,7 +164,7 @@ def _load_journal(path: Path) -> list[dict[str, Any]]:
     ]
 
 
-def _load_audit(path: Path, kernel_id: Optional[str]) -> tuple[str, list[dict[str, Any]], bool]:
+def _load_audit(path: Path, kernel_id: str | None) -> tuple[str, list[dict[str, Any]], bool]:
     with closing(_connect_readonly(path)) as connection:
         _require_table(connection, AUDIT_TABLE, "AUDIT_TABLE_MISSING")
         kernel_rows = connection.execute(
@@ -224,7 +224,7 @@ def _matches(
     ]
 
 
-def _expected_operation_id(record: dict[str, Any]) -> Optional[str]:
+def _expected_operation_id(record: dict[str, Any]) -> str | None:
     try:
         return derive_operation_id(
             request_id=record["request_id"],
@@ -286,7 +286,7 @@ def _is_pre_dispatch_denial(entry: dict[str, Any]) -> bool:
     return any(error.startswith(prefix) for prefix in _PRE_DISPATCH_DENIAL_PREFIXES)
 
 
-def _audit_binding(entry: dict[str, Any]) -> Optional[tuple[str, str, str]]:
+def _audit_binding(entry: dict[str, Any]) -> tuple[str, str, str] | None:
     """Return the request/permit/params binding an entry can correlate on."""
     request_id = entry.get("request_id")
     permit_id = entry.get("permit_digest")
@@ -384,7 +384,7 @@ def reconcile(
     audit_db: Path,
     journal_db: Path,
     *,
-    kernel_id: Optional[str] = None,
+    kernel_id: str | None = None,
 ) -> dict[str, Any]:
     """Correlate one audit ledger and one provider journal, read-only."""
     audit_path = _validate_source(Path(audit_db))
@@ -427,9 +427,9 @@ def reconcile(
     audit_only, audit_only_pre_dispatch = _audit_only_classifications(
         audit_entries, {record["operation_id"] for record in journal_records}
     )
-    for incident in audit_only:
+    for _incident in audit_only:
         counts[INCIDENT_JOURNAL_RECORD_MISSING] = counts.get(INCIDENT_JOURNAL_RECORD_MISSING, 0) + 1
-    for denied in audit_only_pre_dispatch:
+    for _denied in audit_only_pre_dispatch:
         counts[PREDISPATCH_DENIED] = counts.get(PREDISPATCH_DENIED, 0) + 1
 
     if audit_only or any(key in _INCIDENT for key in counts):
@@ -459,7 +459,7 @@ def reconcile(
     }
 
 
-def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--audit-db", type=Path, required=True)
     parser.add_argument("--journal-db", type=Path, required=True)
@@ -471,7 +471,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         report = reconcile(args.audit_db, args.journal_db, kernel_id=args.kernel_id)

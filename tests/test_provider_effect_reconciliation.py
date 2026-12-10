@@ -901,6 +901,7 @@ def _p3_stop_entrant(entrant: subprocess.Popen[str], go: Path) -> None:
         try:
             os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
+            # The process group may already have exited.
             pass
     try:
         entrant.wait(timeout=5)
@@ -909,6 +910,7 @@ def _p3_stop_entrant(entrant: subprocess.Popen[str], go: Path) -> None:
         try:
             entrant.wait(timeout=5)
         except subprocess.TimeoutExpired:
+            # Callers separately check for surviving processes.
             pass
     for pipe in (entrant.stdout, entrant.stderr):
         if pipe is not None and not pipe.closed:
@@ -1199,7 +1201,6 @@ def test_incident_runbook_working_copy_stages_in_root_controlled_tree():
     evidence = base / "evidence"
     live = base / "live"
     reconcile = base / "reconcile"
-    signed = base / "signed.json"
     snapshot = evidence / "incident-test"
     work = reconcile / "reconcile-test"
     audit = "audit.sqlite3"
