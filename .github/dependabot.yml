@@ -17,3 +17,14 @@ updates:
     labels:
       - "dependencies"
       - "ci"
+    groups:
+      codeql-actions:
+        applies-to: version-updates
+        patterns:
+          - "github/codeql-action"
+          - "github/codeql-action/*"
+      codeql-security:
+        applies-to: security-updates
+        patterns:
+          - "github/codeql-action"
+          - "github/codeql-action/*"
