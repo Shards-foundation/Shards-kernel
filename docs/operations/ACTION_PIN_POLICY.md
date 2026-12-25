@@ -18,7 +18,7 @@ to dereference to the pinned commit above. The tag object is unsigned;
 GitHub reports the target commit signature as verified and valid.
 The [immutable v4.39.7 release](https://github.com/github/codeql-action/releases/tag/v4.39.7),
 published on 14 December 2026, addresses
-[GHSA-r4rr-x8p7-qv2x](https://github.com/advisories/GHSA-r4rr-x8p7-qv2x).
+[GHSA-r4rr-x8p7-qv2x](https://github.com/github/codeql-action/security/advisories/GHSA-r4rr-x8p7-qv2x).
 This release supersedes the affected `v4.39.4` pin. Dependency remediation
 alone does not establish whether historical credential exposure occurred.
 
