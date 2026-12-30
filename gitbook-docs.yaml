@@ -1,0 +1,32 @@
+$schema: https://api.gitbook.com/gitbook-docs.yaml
+version: 1
+site:
+  title: Shards inc Docs
+  structure:
+    - type: section
+      key: section-kernel
+      title: Shards Kernel
+      path: kernel
+      default: true
+      children:
+        - type: space
+          key: space-kernel-guides
+          title: Kernel Documentation
+          path: guides
+          default: true
+          content:
+            directory: ./docs
+            language: en
+    - type: section
+      key: section-kernel-spec
+      title: Kernel Specification
+      path: specification
+      children:
+        - type: space
+          key: space-kernel-spec
+          title: Normative Specification
+          path: reference
+          default: true
+          content:
+            directory: ./spec
+            language: en
