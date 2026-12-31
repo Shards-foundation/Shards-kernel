@@ -1,6 +1,6 @@
 $schema: https://api.gitbook.com/gitbook-docs.yaml
 site:
-  title: Shards inc Docs
+  title: Shards kernel
   structure:
     - type: section
       key: section-kernel
