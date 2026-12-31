@@ -794,10 +794,12 @@ def test_incident_restart_boots_idle_but_never_repairs_old_outcome(tmp_path, sta
     ] == ["intent"]
 
     stack.server.stop()
-    fresh = snapshot("post-recovery")
+    fresh_audit, fresh_journal = snapshot("post-recovery")
     assert [path.read_bytes() for path in original] == original_bytes
-    assert [item["request_id"] for item in rec.reconcile(*original)["records"]] == ["incident-1"]
-    report = rec.reconcile(*fresh)
+    original_audit, original_journal = original
+    previous = rec.reconcile(original_audit, original_journal)
+    assert [item["request_id"] for item in previous["records"]] == ["incident-1"]
+    report = rec.reconcile(fresh_audit, fresh_journal)
     assert report["status"] == "INCIDENT"
     old = [
         item for item in report["records"] if item["request_id"] == "incident-1"

@@ -224,18 +224,7 @@ def _expected_operation_id(record: dict[str, Any]) -> str | None:
 def _classify(
     record: dict[str, Any], entries: list[dict[str, Any]]
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
-    # A terminal journal row accounts for one effect across repeated intents.
-    # Only a subsequent outcome for the exact binding can complete it.
-    binding = (record["request_id"], record["permit_id"], record["params_sha256"])
-    intent = []
-    outcome = []
-    for entry in entries:
-        if entry.get("tool_name") != TOOL_NAME or _audit_binding(entry) != binding:
-            continue
-        if entry.get("audit_phase") == "intent":
-            intent.append(entry)
-        elif intent and entry.get("audit_phase") == "outcome":
-            outcome.append(entry)
+    intent, outcome = _journal_evidence(record, entries)
     state = record["state"]
 
     if (
@@ -327,10 +316,42 @@ def _pair_outcomes_with_intents(
     return paired
 
 
-def _audit_only_classifications(
-    entries: list[dict[str, Any]], journal_ids: set[str]
+def _denied_before_dispatch(outcomes: list[dict[str, Any]]) -> bool:
+    return bool(outcomes) and all(
+        item.get("decision") == "DENY" and _is_pre_dispatch_denial(item)
+        for item in outcomes
+    )
+
+
+def _journal_evidence(
+    record: dict[str, Any], entries: list[dict[str, Any]]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Split audit intents without a journal row into incidents and safe denials.
+    """Separate denied attempts from evidence of the single journalled effect."""
+    binding = (record["request_id"], record["permit_id"], record["params_sha256"])
+    paired = _pair_outcomes_with_intents(entries)
+    intents = []
+    outcomes = []
+    denied = []
+    for index, entry in enumerate(entries):
+        if entry.get("tool_name") != TOOL_NAME or entry.get("audit_phase") != "intent":
+            continue
+        if _audit_binding(entry) != binding or entry.get("decision") != "ALLOW":
+            continue
+        intents.append(entry)
+        group = paired.get(index, [])
+        if _denied_before_dispatch(group):
+            denied.extend(group)
+        else:
+            outcomes.extend(group)
+    # Denials alone cannot complete a terminal row. Keep them as conflicting
+    # evidence in that case. Never split a contradictory group in two.
+    return intents, outcomes or denied
+
+
+def _audit_only_classifications(
+    entries: list[dict[str, Any]], journal_classes: dict[str, str]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Report unaccounted intents and independently proven denied attempts.
 
     An intent that is followed by matching kernel-generated pre-dispatch
     denials cannot have produced a provider effect. Every other audit-only
@@ -358,23 +379,22 @@ def _audit_only_classifications(
         operation_id = derive_operation_id(
             request_id=request_id, permit_id=permit_id, params_sha256=params_hash,
         )
-        # A journal row is keyed by the deterministic operation id, so every
-        # same-binding intent refers to the same effect. A terminal row blocks
-        # re-dispatch and an open row stays ATTENTION, so per-intent pairing is
-        # only needed when no journal row survives.
-        if operation_id in journal_ids:
-            continue
         outcomes = paired.get(index, [])
+        denied = _denied_before_dispatch(outcomes)
+        # A complete effect can share its ID with an independently denied
+        # attempt. Keep that attempt visible without reusing its denial.
+        classification = journal_classes.get(operation_id)
+        if classification is not None and not (
+            denied and classification in {COMPLETE_SUCCEEDED, COMPLETE_NOT_APPLIED}
+        ):
+            continue
         record: dict[str, Any] = {
             "operation_id": operation_id,
             "request_id": request_id,
             "permit_id": permit_id,
             "audit_phase": "intent",
         }
-        if outcomes and all(
-            candidate.get("decision") == "DENY" and _is_pre_dispatch_denial(candidate)
-            for candidate in outcomes
-        ):
+        if denied:
             record["classification"] = PREDISPATCH_DENIED
             record["outcome_error"] = outcomes[0].get("error")
             pre_dispatch.append(record)
@@ -429,7 +449,7 @@ def reconcile(
         )
 
     audit_only, audit_only_pre_dispatch = _audit_only_classifications(
-        audit_entries, {record["operation_id"] for record in journal_records}
+        audit_entries, {row["operation_id"]: row["classification"] for row in records}
     )
     for item in audit_only + audit_only_pre_dispatch:
         classification = item["classification"]

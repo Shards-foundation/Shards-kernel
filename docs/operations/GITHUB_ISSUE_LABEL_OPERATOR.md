@@ -487,7 +487,11 @@ or malformed parameter hashes cannot prove a denial. Only a subsequent
 outcome with the same request, signed permit and parameter digests can
 account for an intent. A runtime check may deny inside the execution scope
 before provider dispatch. Each such denial applies only to the nearest
-preceding intent with that binding.
+preceding intent with that binding. If a separate attempt with the same
+binding has a complete journalled effect, the report retains that completion
+and lists the denied attempt in `audit_only_pre_dispatch`. The snapshot
+still requires attention. Conflicting outcomes for one intent remain an
+incident. A pre-dispatch denial alone cannot complete a terminal journal row.
 
 An illustrative SQL check is shown below. Every join alias is explicit. A
 previous review sample used `e.request_id = request_id`; an unqualified
@@ -600,6 +604,10 @@ verified checkout of the exact release matching the installed package.
 Use a fresh, root-controlled installation tree. Stop if an existing path is
 symlinked or service-writable. The wheel does not install the operations
 script. Provision it separately and verify access as the service account.
+Use a supported Python with the matching `venv` package. Stage a verified,
+root-controlled offline wheelhouse at `/opt/shards-wheelhouse` containing
+only the matching kernel release and its required crypto dependency wheels
+for this interpreter and platform. Stop if any input is missing or untrusted.
 
 ```bash
 sudo useradd --system --home /opt/shards-kernel --shell /usr/sbin/nologin shards-kernel
@@ -610,7 +618,10 @@ sudo install -o root -g root -m 0644 scripts/ops/reconcile_provider_effects.py \
 sudo install -d -o root -g shards-kernel -m 0750 /etc/shards-kernel
 sudo install -d -o shards-kernel -g shards-kernel -m 0700 /var/lib/shards-kernel/github-operator
 
-# Install the verified release into the root-controlled /opt/shards-kernel/.venv.
+sudo /usr/bin/python3 -I -m venv /opt/shards-kernel/.venv
+sudo /opt/shards-kernel/.venv/bin/python -I -m pip --isolated install \
+  --no-index --no-cache-dir --only-binary=:all: --find-links=/opt/shards-wheelhouse \
+  'shards-kernel[crypto]'
 sudo -u shards-kernel /opt/shards-kernel/.venv/bin/python -I \
   /opt/shards-kernel/scripts/ops/reconcile_provider_effects.py --help
 sudo -u shards-kernel /opt/shards-kernel/.venv/bin/python -m shards_kernel doctor --profile service

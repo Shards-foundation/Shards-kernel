@@ -548,6 +548,46 @@ def test_journal_backed_repeated_binding_is_effect_accounted(tmp_path):
     assert report["audit_only_pre_dispatch"] == []
 
 
+@pytest.mark.parametrize("state", [SUCCEEDED, NOT_APPLIED])
+@pytest.mark.parametrize("order", ["before", "after", "same-intent"])
+def test_terminal_effect_keeps_separate_denials_visible(tmp_path, state, order):
+    audit_path = tmp_path / "audit.sqlite3"
+    journal_path = tmp_path / "journal.sqlite3"
+    audit = _Audit(audit_path)
+    args = ("req-repeated", "b" * 64, _params(31))
+
+    def deny():
+        audit.outcome(
+            *args, allow=False, error="REPLAY_DETECTED", denial_reasons=("REPLAY_DETECTED",),
+        )
+
+    if order == "before":
+        audit.intent(*args)
+        deny()
+    audit.intent(*args)
+    audit.outcome(*args, allow=state == SUCCEEDED)
+    if order == "after":
+        audit.intent(*args)
+    if order != "before":
+        deny()
+    journal = ProviderEffectJournal(str(journal_path))
+    _journal_record(journal, *args, state)
+    report = rec.reconcile(audit_path, journal_path)
+    if order == "same-intent":
+        assert report["status"] == "INCIDENT"
+        assert report["counts"] == {rec.INCIDENT_OUTCOME_MISMATCH: 1}
+        return
+    expected = rec.COMPLETE_SUCCEEDED if state == SUCCEEDED else rec.COMPLETE_NOT_APPLIED
+    assert report["status"] == "ATTENTION"
+    assert report["counts"] == {expected: 1, rec.PREDISPATCH_DENIED: 1}
+    [record] = report["records"]
+    assert record["classification"] == expected
+    assert record["outcome_error"] != "REPLAY_DETECTED"
+    [denied] = report["audit_only_pre_dispatch"]
+    assert denied["outcome_error"] == "REPLAY_DETECTED"
+    assert denied["operation_id"] == record["operation_id"]
+
+
 def test_journal_backed_interleaved_binding_stays_attention_when_open(tmp_path):
     audit_path = tmp_path / "audit.sqlite3"
     journal_path = tmp_path / "journal.sqlite3"
@@ -791,7 +831,9 @@ def test_incident_runbook_uses_a_readable_working_copy_and_honest_exit_code():
     script = "/opt/shards-kernel/scripts/ops/reconcile_provider_effects.py"
     install = doc.split("## Install on Ubuntu/Debian ARM64", 1)[1]
     assert "sudo install -o root -g root -m 0644 scripts/ops/reconcile_provider_effects.py" in install
-    assert f"{script} --help" in install and script in reconcile_command
+    assert install.index("-m venv /opt/shards-kernel/.venv") < install.index("-m pip --isolated install")
+    assert install.index("--no-index") < install.index(f"{script} --help")
+    assert script in reconcile_command
     assert "there is no per-record exit code" in doc
     assert "exits `0` for the new operation" not in doc
     assert "`PREDISPATCH_DENIED`" in doc
