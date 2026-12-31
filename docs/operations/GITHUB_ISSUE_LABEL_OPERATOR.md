@@ -123,7 +123,9 @@ profile **requires** `gateway`; a v3 document without it is rejected.
 
 Validation rules include:
 
-- `owner`/`repo` are concrete GitHub names; no URLs, globs or path traversal.
+- `owner` and `repo` are concrete ASCII names with alphanumeric endpoints.
+  Each is at most 100 characters. The combined `owner/repo`, including the
+  slash, must fit the journal's 200-character limit.
 - `allowed_labels` is a unique nonempty list of at most 32 exact names.
 - `max_issue_number` is an integer between 1 and 10,000,000.
 - `journal_db` and `audit_db` are absolute paths whose parent exists; symlinks
@@ -215,8 +217,11 @@ no provider call.
 
 ## Effect semantics
 
-The provider journals every operation before dispatch. It never retries a
-possibly applied write automatically.
+The provider requires a journal reservation before contacting GitHub and a
+durable `DISPATCHED` record before POST. It never retries a possibly applied
+write automatically. The table assumes journal writes succeed. If recording
+an outcome fails, the provider refuses success and the effect can remain
+uncertain, even after a successful POST. Preserve the evidence and reconcile.
 
 | Observation | Journal state | Effect |
 | --- | --- | --- |
@@ -233,10 +238,13 @@ The journal `provider_ref` is a bounded, printable-ASCII evidence string. It
 keeps the readable `github:<owner>/<repo>#<issue>:<label>` form when that value
 is at most 200 characters and ASCII. A Unicode or over-long label is stored as
 `github:sha256:<64 hex>`, a SHA-256 digest over the exact
-provider/owner/repo/issue/label tuple. The digest is deterministic and never
-truncates or aliases two different effects. The journal's `params_sha256` is
-still the authoritative parameter binding. GitHub label names are not otherwise
-restricted to ASCII by this adapter.
+provider/owner/repo/issue/label tuple with a versioned domain. It covers the
+full input without truncation and is deterministic and collision-resistant.
+The journal's `params_sha256` remains the authoritative parameter binding.
+Retain the exact approved request and signed permit in protected incident
+records. A digest cannot recover the issue number or label. If the original
+parameters cannot be independently established and matched to the recorded
+digests, keep the incident open and do not guess or retry.
 
 This is **not** an exactly-once side-effect guarantee. If a request ends
 `UNKNOWN`, a human must inspect the issue. A new action requires a new signed
@@ -272,13 +280,26 @@ result.
 
 ### 2. Preserve same-snapshot evidence
 
-Capture both SQLite databases from the **same instant**, plus the signed
-policy and unit/environment metadata (never the secret values):
+Replace every `<id>` below with the same fresh identifier consisting only of
+ASCII letters, digits, hyphens and underscores. Never paste the angle brackets
+into the shell. Use a trusted operator shell and a reviewed installation.
+
+Stop the unit and exclude **all** writers throughout both backups. Sequential
+SQLite backups form a consistent pair only while the source databases are
+quiescent. Verify that both sources are the expected regular files, that the
+service account is isolated and that no other process can replace the sources.
+If these conditions cannot be guaranteed, stop and escalate. Preserve the
+signed policy and unit/environment metadata without secret values.
 
 ```bash
 set -euo pipefail
 
 sudo systemctl stop shards-kernel-github-operator.service
+# Confirm all writers have stopped before proceeding.
+sudo test -f /var/lib/shards-kernel/github-operator/audit.sqlite3
+sudo test ! -L /var/lib/shards-kernel/github-operator/audit.sqlite3
+sudo test -f /var/lib/shards-kernel/github-operator/provider-journal.sqlite3
+sudo test ! -L /var/lib/shards-kernel/github-operator/provider-journal.sqlite3
 
 # Root-owned evidence parent; the service cannot traverse or modify it.
 sudo test ! -L /var/lib/shards-kernel-incident
@@ -394,8 +415,9 @@ and is not inside the handed-off tree. Do not recursively delete the
 service-owned destination; investigate and remove the stale root-owned
 staging directory explicitly, or use a new ID.
 
-Confirm the working copy is byte-identical to the preserved snapshot before
-running anything:
+Compare each working file's SHA-256 value with the corresponding preserved
+file before reconciliation and again immediately afterwards. Record the
+values and stop on any mismatch. Run the comparison with explicit filenames.
 
 ```bash
 sudo sha256sum \
@@ -407,8 +429,11 @@ sudo -u shards-kernel sha256sum \
 ```
 
 The working directory is writable by the service account so SQLite can create
-its read-only `-shm`/`-wal` side files there. The preserved snapshot stays
-private and immutable.
+its read-only `-shm`/`-wal` side files there. Keep the unit stopped and
+exclude all other processes under that UID from handoff through the final
+comparison. A checksum alone cannot rule out concurrent changes, including
+side-file substitution. If the UID or host is suspect, do not accept the
+report. Preserve the root-only originals and escalate for isolated analysis.
 
 ### 3. Establish external ground truth, read-only
 
@@ -422,11 +447,13 @@ stop and treat it as a separate scope incident.
 
 ### 4. Correlate journal and audit, read-only
 
-Run the read-only reconciliation tool as the unprivileged service account
-against the working copy:
+Use the script provisioned from the verified release checkout in the install
+section. Run it as the unprivileged service account against the working copy.
+Record the JSON and exit status even when the tool exits nonzero. Repeat
+the step 2 file comparisons before accepting the report.
 
 ```bash
-sudo -u shards-kernel /opt/shards-kernel/.venv/bin/python \
+sudo -u shards-kernel /opt/shards-kernel/.venv/bin/python -I \
   /opt/shards-kernel/scripts/ops/reconcile_provider_effects.py \
   --audit-db /var/lib/shards-kernel-reconcile/reconcile-<id>/audit.sqlite3 \
   --journal-db /var/lib/shards-kernel-reconcile/reconcile-<id>/provider-journal.sqlite3
@@ -453,7 +480,14 @@ classifications, not only the exit status.
 | `PREDISPATCH_DENIED` | Audit intent followed by a kernel-generated denial before provider dispatch (for example `REPLAY_DETECTED`, an expired authorisation deadline or a denying runtime hook); no provider effect, but still requires attention |
 | `QUARANTINED_UNKNOWN` | Ambiguous provider effect; human read-back required |
 | `OPEN_OPERATION` | `INTENT`/`DISPATCHED`; never retry automatically |
-| `BINDING_MISMATCH` | Re-derived operation id or provider/action binding disagrees |
+| `BINDING_MISMATCH` | A journal binding disagrees or a provider intent cannot be correlated safely. The latter is listed in `audit_only_incidents` by zero-based ledger position with a null operation ID. |
+
+A verified hash chain can contain unusable provider evidence. Missing, empty
+or malformed parameter hashes cannot prove a denial. Only a subsequent
+outcome with the same request, signed permit and parameter digests can
+account for an intent. A runtime check may deny inside the execution scope
+before provider dispatch. Each such denial applies only to the nearest
+preceding intent with that binding.
 
 An illustrative SQL check is shown below. Every join alias is explicit. A
 previous review sample used `e.request_id = request_id`; an unqualified
@@ -518,7 +552,15 @@ After the incident record is accepted:
 
 ### 7. True recovery acceptance
 
-Recovery is complete only when all of these are observed and recorded:
+After the authorised new operation and replay check, record the health and
+status observations, then stop the unit again. Repeat step 2 with a **new ID**
+and no writers to capture a **fresh consistent pair** of audit and journal
+databases. Preserve the original incident snapshot unchanged. Stage and
+verify a new working copy from the fresh pair and run steps 3–4 against it.
+The pre-recovery working copy cannot establish the outcome of a later request.
+Keep admission closed pending the operator's recovery decision.
+
+Recovery is complete only when all of these are observed and recorded.
 
 1. The preserved audit chain verifies (`replay_and_verify` / restore drill).
 2. Reconciliation reports `COMPLETE_SUCCEEDED` for the new operation and
@@ -553,15 +595,24 @@ Recovery is complete only when all of these are observed and recorded:
 ## Install on Ubuntu/Debian ARM64
 
 The unit targets a native ARM64 Python environment. Validate it on the target
-host; this repository's test environment is Linux x86_64.
+host. This repository's test environment is Linux x86_64. Start from a
+verified checkout of the exact release matching the installed package.
+Use a fresh, root-controlled installation tree. Stop if an existing path is
+symlinked or service-writable. The wheel does not install the operations
+script. Provision it separately and verify access as the service account.
 
 ```bash
 sudo useradd --system --home /opt/shards-kernel --shell /usr/sbin/nologin shards-kernel
-sudo install -d -o shards-kernel -g shards-kernel -m 0750 /opt/shards-kernel
+sudo install -d -o root -g shards-kernel -m 0750 /opt/shards-kernel
+sudo install -d -o root -g root -m 0755 /opt/shards-kernel/scripts/ops
+sudo install -o root -g root -m 0644 scripts/ops/reconcile_provider_effects.py \
+  /opt/shards-kernel/scripts/ops/reconcile_provider_effects.py
 sudo install -d -o root -g shards-kernel -m 0750 /etc/shards-kernel
 sudo install -d -o shards-kernel -g shards-kernel -m 0700 /var/lib/shards-kernel/github-operator
 
-# Install the release into /opt/shards-kernel/.venv (see release verification).
+# Install the verified release into the root-controlled /opt/shards-kernel/.venv.
+sudo -u shards-kernel /opt/shards-kernel/.venv/bin/python -I \
+  /opt/shards-kernel/scripts/ops/reconcile_provider_effects.py --help
 sudo -u shards-kernel /opt/shards-kernel/.venv/bin/python -m shards_kernel doctor --profile service
 
 sudo install -o root -g shards-kernel -m 0640 \

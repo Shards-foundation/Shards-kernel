@@ -147,6 +147,7 @@ def test_unicode_label_is_journaled_with_bounded_reference(tmp_path, server):
     record = journal.get(op)
     assert record.state == SUCCEEDED
     assert record.provider_ref == effect.provider_ref
+    assert record.params_sha256 == compute_hash_dict({"issue_number": 7, "label": label})
 
     # A restart reads the terminal record and never sends a second POST.
     restarted = GitHubIssueLabelProvider(
@@ -196,6 +197,12 @@ def test_over_long_ascii_reference_is_digested_and_terminal(tmp_path, server):
     assert server.labels[7] == {label}
 
 
+@pytest.mark.parametrize("owner,repo", [("octo\n", "demo"), ("octo", "demo\n")])
+def test_config_rejects_terminal_newline_in_resource(owner, repo):
+    with pytest.raises(ProviderValidationError, match="INVALID_(OWNER|REPO)"):
+        GitHubIssueLabelConfig(owner, repo, frozenset({"triage"}))
+
+
 def test_config_rejects_resource_longer_than_journal_reference():
     with pytest.raises(ProviderValidationError, match="RESOURCE_TOO_LONG"):
         GitHubIssueLabelConfig(
@@ -205,7 +212,7 @@ def test_config_rejects_resource_longer_than_journal_reference():
         )
 
 
-def test_provider_reference_is_deterministic_and_unambiguous():
+def test_provider_reference_is_deterministic_and_label_sensitive():
     first = _provider_reference("octo", "demo", 7, "bug \U0001F41B")
     assert first == _provider_reference("octo", "demo", 7, "bug \U0001F41B")
     assert first != _provider_reference("octo", "demo", 7, "bug \U0001F41C")
@@ -1102,6 +1109,7 @@ def test_record_outcome_failure_never_reports_success(tmp_path, server, monkeypa
             request_id="req-1", permit_id="p" * 64,
         )
     assert server.post_count == 1
+    assert journal.get(operation_id(7, "triage")).state == DISPATCHED
 
 
 def test_journal_constructor_and_io_failures_are_sanitized(tmp_path, monkeypatch):

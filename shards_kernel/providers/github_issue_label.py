@@ -185,9 +185,9 @@ def _provider_reference(owner: str, repo: str, issue: int, label: str) -> str:
     The readable ``github:owner/repo#issue:label`` form is kept when it fits
     the journal's reference bound. A Unicode or over-long value is replaced by
     a SHA-256 digest over the exact owner/repo/issue/label tuple. The digest is
-    deterministic and collision-resistant, so it never silently truncates or
-    aliases two different effects. The journal's ``params_sha256`` remains the
-    authoritative parameter binding; this reference is evidence only.
+    deterministic and collision-resistant. It covers the full input without
+    truncation. The journal's ``params_sha256`` remains the authoritative
+    parameter binding. The reference is supplementary evidence.
     """
     plain = f"github:{owner}/{repo}#{issue}:{label}"
     if (
@@ -238,6 +238,15 @@ class EnvTokenSupplier:
         return _validated_token(value)
 
 
+def validate_github_resource(owner: str, repo: str) -> None:
+    """Check the same journal resource at policy parsing and provider startup."""
+    for value, label in ((owner, "owner"), (repo, "repo")):
+        if not isinstance(value, str) or not _OWNER_RE.fullmatch(value):
+            raise ProviderValidationError("INVALID_" + label.upper())
+    if len(f"{owner}/{repo}") > _MAX_PROVIDER_REFERENCE:
+        raise ProviderValidationError("RESOURCE_TOO_LONG")
+
+
 @dataclass(frozen=True)
 class GitHubIssueLabelConfig:
     """Operator-pinned provider scope. Contains no credential value."""
@@ -251,11 +260,7 @@ class GitHubIssueLabelConfig:
     token_env: str = "SHARDS_KERNEL_GITHUB_TOKEN"
 
     def __post_init__(self) -> None:
-        for value, label in ((self.owner, "owner"), (self.repo, "repo")):
-            if not isinstance(value, str) or not _OWNER_RE.match(value) or value in {".", ".."}:
-                raise ProviderValidationError("INVALID_" + label.upper())
-        if len(f"{self.owner}/{self.repo}") > _MAX_PROVIDER_REFERENCE:
-            raise ProviderValidationError("RESOURCE_TOO_LONG")
+        validate_github_resource(self.owner, self.repo)
         if not isinstance(self.allowed_labels, frozenset) or not self.allowed_labels:
             raise ProviderValidationError("LABEL_ALLOWLIST_REQUIRED")
         if len(self.allowed_labels) > 32:

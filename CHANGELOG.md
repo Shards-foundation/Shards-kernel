@@ -63,7 +63,8 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### Fixed
 
-- GitHub issue-label effects now always reach a terminal journal state. A Unicode or over-long label that passed configuration is journalled with a bounded `github:sha256:<digest>` provider reference instead of raising `ValueError` after the POST. Configuration rejects an owner/repository pair whose resource name exceeds the journal bound. The reconciler classifies an audited intent followed by a kernel-generated pre-dispatch denial (for example a replay race) as `PREDISPATCH_DENIED` attention, not a missing-journal incident. The incident runbook now uses a separate unprivileged working copy and states that exit `2` persists while an older incident remains.
+- GitHub issue-label operations retain readable journal references where valid and use a bounded `github:sha256:<digest>` when Unicode or length would prevent recording an outcome. Storage failure can still leave an effect uncertain. Policy parsing and provider construction reject invalid or oversized repository resources.
+- The reconciler reports a proven pre-dispatch denial as `PREDISPATCH_DENIED` attention. Unusable provider intent bindings, missing evidence and contradictory outcomes remain incidents. The recovery runbook requires a fresh, consistent database pair after recovery. Exit status reflects the entire snapshot.
 
 ### Removed
 

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import stat
 import sys
@@ -82,7 +83,8 @@ _INCIDENT = frozenset(
 )
 _ATTENTION = frozenset({QUARANTINED_UNKNOWN, OPEN_OPERATION, PREDISPATCH_DENIED})
 
-# Kernel-generated denials that occur before the execution scope is entered.
+# Kernel-generated denials before provider dispatch. Runtime checks can
+# already be inside execution_scope when they deny the request.
 # A tool-generated error can be produced after an external effect, so it must
 # stay an incident rather than being classified as a safe non-effect.
 _PRE_DISPATCH_DENIAL_ERRORS = frozenset(
@@ -208,22 +210,6 @@ def _load_audit(path: Path, kernel_id: str | None) -> tuple[str, list[dict[str, 
     return cast(str, kernel_id), entries, True
 
 
-def _matches(
-    entries: list[dict[str, Any]],
-    phase: str,
-    permit_id: str,
-    params_hash: str,
-) -> list[dict[str, Any]]:
-    return [
-        entry
-        for entry in entries
-        if entry.get("audit_phase") == phase
-        and entry.get("tool_name") == TOOL_NAME
-        and entry.get("permit_digest") == permit_id
-        and entry.get("params_hash") == params_hash
-    ]
-
-
 def _expected_operation_id(record: dict[str, Any]) -> str | None:
     try:
         return derive_operation_id(
@@ -238,8 +224,18 @@ def _expected_operation_id(record: dict[str, Any]) -> str | None:
 def _classify(
     record: dict[str, Any], entries: list[dict[str, Any]]
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
-    intent = _matches(entries, "intent", record["permit_id"], record["params_sha256"])
-    outcome = _matches(entries, "outcome", record["permit_id"], record["params_sha256"])
+    # A terminal journal row accounts for one effect across repeated intents.
+    # Only a subsequent outcome for the exact binding can complete it.
+    binding = (record["request_id"], record["permit_id"], record["params_sha256"])
+    intent = []
+    outcome = []
+    for entry in entries:
+        if entry.get("tool_name") != TOOL_NAME or _audit_binding(entry) != binding:
+            continue
+        if entry.get("audit_phase") == "intent":
+            intent.append(entry)
+        elif intent and entry.get("audit_phase") == "outcome":
+            outcome.append(entry)
     state = record["state"]
 
     if (
@@ -255,7 +251,7 @@ def _classify(
             return INCIDENT_INTENT_MISSING, intent, outcome
         if not outcome:
             return INCIDENT_EFFECT_APPLIED_NO_OUTCOME, intent, outcome
-        if outcome[0].get("decision") == "ALLOW" and not outcome[0].get("error"):
+        if all(item.get("decision") == "ALLOW" and not item.get("error") for item in outcome):
             return COMPLETE_SUCCEEDED, intent, outcome
         return INCIDENT_OUTCOME_MISMATCH, intent, outcome
 
@@ -264,7 +260,8 @@ def _classify(
             return INCIDENT_INTENT_MISSING, intent, outcome
         if not outcome:
             return INCIDENT_NOT_APPLIED_NO_OUTCOME, intent, outcome
-        if outcome[0].get("decision") == "DENY":
+        if all(item.get("decision") == "DENY" and not _is_pre_dispatch_denial(item)
+               for item in outcome):
             return COMPLETE_NOT_APPLIED, intent, outcome
         return INCIDENT_OUTCOME_MISMATCH, intent, outcome
 
@@ -291,11 +288,13 @@ def _audit_binding(entry: dict[str, Any]) -> tuple[str, str, str] | None:
     request_id = entry.get("request_id")
     permit_id = entry.get("permit_digest")
     params_hash = entry.get("params_hash")
-    if not isinstance(request_id, str) or not request_id:
+    # The adapter accepts bounded printable request IDs. Both digests are
+    # canonical SHA-256 hex strings in a signed v2 provider execution.
+    if not isinstance(request_id, str) or not re.fullmatch(r"[ -~]{1,100}", request_id):
         return None
-    if not isinstance(permit_id, str) or not permit_id:
+    if not isinstance(permit_id, str) or not re.fullmatch(r"[0-9a-f]{64}", permit_id):
         return None
-    if not isinstance(params_hash, str) or not params_hash:
+    if not isinstance(params_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", params_hash):
         return None
     return request_id, permit_id, params_hash
 
@@ -343,17 +342,22 @@ def _audit_only_classifications(
     for index, entry in enumerate(entries):
         if entry.get("audit_phase") != "intent" or entry.get("tool_name") != TOOL_NAME:
             continue
-        params_hash = entry.get("params_hash")
-        if not isinstance(params_hash, str) or not params_hash:
+        binding = _audit_binding(entry)
+        if binding is None or entry.get("decision") != "ALLOW":
+            # Chain integrity does not guarantee a usable provider intent.
+            # Identify the row without inventing an operation ID or echoing
+            # malformed, potentially unbounded fields.
+            incidents.append({
+                "classification": BINDING_MISMATCH,
+                "audit_phase": "intent",
+                "ledger_seq": index,
+                "operation_id": None,
+            })
             continue
-        try:
-            operation_id = derive_operation_id(
-                request_id=entry.get("request_id"),
-                permit_id=entry.get("permit_digest"),
-                params_sha256=params_hash,
-            )
-        except ProviderValidationError:
-            continue
+        request_id, permit_id, params_hash = binding
+        operation_id = derive_operation_id(
+            request_id=request_id, permit_id=permit_id, params_sha256=params_hash,
+        )
         # A journal row is keyed by the deterministic operation id, so every
         # same-binding intent refers to the same effect. A terminal row blocks
         # re-dispatch and an open row stays ATTENTION, so per-intent pairing is
@@ -363,8 +367,8 @@ def _audit_only_classifications(
         outcomes = paired.get(index, [])
         record: dict[str, Any] = {
             "operation_id": operation_id,
-            "request_id": entry.get("request_id"),
-            "permit_id": entry.get("permit_digest"),
+            "request_id": request_id,
+            "permit_id": permit_id,
             "audit_phase": "intent",
         }
         if outcomes and all(
@@ -427,10 +431,9 @@ def reconcile(
     audit_only, audit_only_pre_dispatch = _audit_only_classifications(
         audit_entries, {record["operation_id"] for record in journal_records}
     )
-    for _incident in audit_only:
-        counts[INCIDENT_JOURNAL_RECORD_MISSING] = counts.get(INCIDENT_JOURNAL_RECORD_MISSING, 0) + 1
-    for _denied in audit_only_pre_dispatch:
-        counts[PREDISPATCH_DENIED] = counts.get(PREDISPATCH_DENIED, 0) + 1
+    for item in audit_only + audit_only_pre_dispatch:
+        classification = item["classification"]
+        counts[classification] = counts.get(classification, 0) + 1
 
     if audit_only or any(key in _INCIDENT for key in counts):
         status = "INCIDENT"
