@@ -61,6 +61,11 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 - Extended smoke script coverage to execute reference implementation runtime checks.
 - Updated release workflow to verify distribution metadata with `twine check` before PyPI publishing.
 
+### Fixed
+
+- GitHub issue-label operations retain readable journal references where valid and use a bounded `github:sha256:<digest>` when Unicode or length would prevent recording an outcome. Storage failure can still leave an effect uncertain. Policy parsing and provider construction reject invalid or oversized repository resources.
+- The reconciler reports a proven pre-dispatch denial as `PREDISPATCH_DENIED` attention. Unusable provider intent bindings, missing evidence and contradictory outcomes remain incidents. The recovery runbook requires a fresh, consistent database pair after recovery. Exit status reflects the entire snapshot.
+
 ### Removed
 
 - **BREAKING:** Removed checks not yet rebuilt: sequence numbering (`ledger_seq`), permit enforcement, nonce replay, and state transitions.

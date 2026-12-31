@@ -30,6 +30,8 @@ from shards_kernel.providers.github_issue_label import (
     GitHubIssueLabelProvider,
     HttpTransport,
     ProviderError,
+    ProviderValidationError,
+    validate_github_resource,
 )
 from shards_kernel.providers.journal import ProviderEffectJournal
 from shards_kernel.sdk.server import KernelServer
@@ -131,18 +133,6 @@ def _validated_tools(value: Any, allowed: frozenset[str] = _ALLOWED_TOOLS) -> li
     return value
 
 
-def _github_name(value: Any, label: str) -> str:
-    if (
-        not isinstance(value, str)
-        or not (1 <= len(value) <= 100)
-        or not value.isascii()
-        or not all(c.isalnum() or c in "-_." for c in value)
-        or value in {".", ".."}
-    ):
-        raise ValueError(label + " must be a concrete GitHub owner/repository name")
-    return value
-
-
 def _label_name(value: Any) -> str:
     if (
         not isinstance(value, str)
@@ -191,8 +181,11 @@ def _parse_github_provider(value: Any) -> GitHubProviderConfig:
     )
     if provider["kind"] != "github_issue_label":
         raise ValueError("Unsupported provider kind")
-    owner = _github_name(provider["owner"], "provider owner")
-    repo = _github_name(provider["repo"], "provider repo")
+    owner, repo = provider["owner"], provider["repo"]
+    try:
+        validate_github_resource(owner, repo)
+    except ProviderValidationError as exc:
+        raise ValueError(f"Invalid GitHub provider resource ({exc.code})") from None
     labels = provider["allowed_labels"]
     if (
         not isinstance(labels, list)

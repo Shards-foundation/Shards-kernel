@@ -123,7 +123,9 @@ profile **requires** `gateway`; a v3 document without it is rejected.
 
 Validation rules include:
 
-- `owner`/`repo` are concrete GitHub names; no URLs, globs or path traversal.
+- `owner` and `repo` are concrete ASCII names with alphanumeric endpoints.
+  Each is at most 100 characters. The combined `owner/repo`, including the
+  slash, must fit the journal's 200-character limit.
 - `allowed_labels` is a unique nonempty list of at most 32 exact names.
 - `max_issue_number` is an integer between 1 and 10,000,000.
 - `journal_db` and `audit_db` are absolute paths whose parent exists; symlinks
@@ -215,8 +217,11 @@ no provider call.
 
 ## Effect semantics
 
-The provider journals every operation before dispatch. It never retries a
-possibly applied write automatically.
+The provider requires a journal reservation before contacting GitHub and a
+durable `DISPATCHED` record before POST. It never retries a possibly applied
+write automatically. The table assumes journal writes succeed. If recording
+an outcome fails, the provider refuses success and the effect can remain
+uncertain, even after a successful POST. Preserve the evidence and reconcile.
 
 | Observation | Journal state | Effect |
 | --- | --- | --- |
@@ -228,6 +233,18 @@ possibly applied write automatically.
 | Preflight issue missing (404) | `NOT_APPLIED` | No POST |
 | Preflight read-back unavailable | `NOT_APPLIED` | No POST; new signed permit required |
 | Restart with `DISPATCHED`/`UNKNOWN` record | read-back only | `SUCCEEDED` only if label visible, otherwise `UNKNOWN` |
+
+The journal `provider_ref` is a bounded, printable-ASCII evidence string. It
+keeps the readable `github:<owner>/<repo>#<issue>:<label>` form when that value
+is at most 200 characters and ASCII. A Unicode or over-long label is stored as
+`github:sha256:<64 hex>`, a SHA-256 digest over the exact
+provider/owner/repo/issue/label tuple with a versioned domain. It covers the
+full input without truncation and is deterministic and collision-resistant.
+The journal's `params_sha256` remains the authoritative parameter binding.
+Retain the exact approved request and signed permit in protected incident
+records. A digest cannot recover the issue number or label. If the original
+parameters cannot be independently established and matched to the recorded
+digests, keep the incident open and do not guess or retry.
 
 This is **not** an exactly-once side-effect guarantee. If a request ends
 `UNKNOWN`, a human must inspect the issue. A new action requires a new signed
@@ -263,22 +280,160 @@ result.
 
 ### 2. Preserve same-snapshot evidence
 
-Capture both SQLite databases from the **same instant**, plus the signed
-policy and unit/environment metadata (never the secret values):
+Replace every `<id>` below with the same fresh identifier consisting only of
+ASCII letters, digits, hyphens and underscores. Never paste the angle brackets
+into the shell. Use a trusted operator shell and a reviewed installation.
+
+Stop the unit and exclude **all** writers throughout both backups. Sequential
+SQLite backups form a consistent pair only while the source databases are
+quiescent. Verify that both sources are the expected regular files, that the
+service account is isolated and that no other process can replace the sources.
+If these conditions cannot be guaranteed, stop and escalate. Preserve the
+signed policy and unit/environment metadata without secret values.
 
 ```bash
+set -euo pipefail
+
 sudo systemctl stop shards-kernel-github-operator.service
-sudo install -d -m 0700 /var/lib/shards-kernel/incident-<id>
+# Confirm all writers have stopped before proceeding.
+sudo test -f /var/lib/shards-kernel/github-operator/audit.sqlite3
+sudo test ! -L /var/lib/shards-kernel/github-operator/audit.sqlite3
+sudo test -f /var/lib/shards-kernel/github-operator/provider-journal.sqlite3
+sudo test ! -L /var/lib/shards-kernel/github-operator/provider-journal.sqlite3
+
+# Root-owned evidence parent; the service cannot traverse or modify it.
+sudo test ! -L /var/lib/shards-kernel-incident
+sudo install -d -o root -g root -m 0700 /var/lib/shards-kernel-incident
+
+# Exclusive creation: mkdir fails if the incident ID already exists, so
+# preserved evidence is never reused or overwritten.
+sudo mkdir -m 0700 /var/lib/shards-kernel-incident/incident-<id>
+sudo chown root:root /var/lib/shards-kernel-incident/incident-<id>
+sudo chmod 0700 /var/lib/shards-kernel-incident/incident-<id>
+
 sudo sqlite3 /var/lib/shards-kernel/github-operator/audit.sqlite3 \
-  ".backup '/var/lib/shards-kernel/incident-<id>/audit.sqlite3'"
+  ".backup '/var/lib/shards-kernel-incident/incident-<id>/audit.sqlite3'"
 sudo sqlite3 /var/lib/shards-kernel/github-operator/provider-journal.sqlite3 \
-  ".backup '/var/lib/shards-kernel/incident-<id>/provider-journal.sqlite3'"
+  ".backup '/var/lib/shards-kernel-incident/incident-<id>/provider-journal.sqlite3'"
 sudo cp /etc/shards-kernel/github-operator.signed.json \
-  /var/lib/shards-kernel/incident-<id>/
+  /var/lib/shards-kernel-incident/incident-<id>/
+sudo chmod 0400 \
+  /var/lib/shards-kernel-incident/incident-<id>/audit.sqlite3 \
+  /var/lib/shards-kernel-incident/incident-<id>/provider-journal.sqlite3 \
+  /var/lib/shards-kernel-incident/incident-<id>/github-operator.signed.json
 ```
 
-Record `sha256sum`, inode, size and mtime of every preserved file. Make the
-copies read-only. Do not edit, repair or re-sign either database.
+The directory is **root-owned and root-only**. Record `sha256sum`, inode,
+size and mtime of every preserved file. Do not edit, repair or re-sign
+either database.
+
+The exclusive `mkdir` is deliberate. If the incident ID already exists, the
+block stops before any backup or copy; do not reuse, remove or overwrite an
+existing evidence directory to make a retry succeed. Choose a new ID after
+investigating the failed attempt.
+
+Name every preserved file explicitly. The invoking shell expands a `*` or
+`*.sqlite3` operand **before** `sudo` changes identity, and an unprivileged
+caller cannot enumerate a root-only `0700` directory. The unexpanded pattern
+then reaches `chmod`/`chown`/`sha256sum` as a literal string and fails with
+`No such file or directory`, even though the elevated command itself is
+permitted. Do not loosen the snapshot permissions to make a glob work.
+
+The reconciler must run as an unprivileged account, so it cannot read that
+root-only snapshot directly. Stage a disposable working copy in a fresh,
+root-controlled directory under a root-owned parent, set its metadata before
+handing it to the service account, and leave the preserved snapshot untouched.
+
+The live state directory `/var/lib/shards-kernel/github-operator` is owned by
+the service, so it is not a safe destination for privileged writes. A
+pre-existing service-controlled symlink there could redirect `cp`, `chown` or
+`chmod` to an unrelated root-owned file. The recipe below therefore uses a
+separate root-owned parent, refuses pre-existing paths, populates and sets
+metadata while the tree is still root-controlled, publishes it with one
+rename, and only then gives the directory to the service. No privileged
+pathname operation touches the service-owned tree afterwards. Run this block
+in a shell with `set -e` (or run each command separately and stop on the first
+non-zero exit):
+
+```bash
+set -euo pipefail
+
+# Root-owned, service-traversable parent. It must not be writable by the
+# service, so a compromised service cannot substitute entries.
+sudo test ! -L /var/lib/shards-kernel-reconcile
+sudo install -d -o root -g root -m 0711 /var/lib/shards-kernel-reconcile
+
+# Fail closed on a pre-existing staging path, including a dangling symlink.
+sudo test ! -e /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
+sudo test ! -L /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
+
+# Fresh root-controlled staging; the service has no access to it. mkdir is
+# exclusive, so a concurrent invocation with the same ID fails closed.
+sudo mkdir -m 0700 /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
+sudo chown root:root /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
+sudo chmod 0700 /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging
+
+# Re-check the destination after acquiring the staging directory. Another
+# invocation may have published it while this one was between the checks and
+# the mkdir.
+sudo test ! -e /var/lib/shards-kernel-reconcile/reconcile-<id>
+sudo test ! -L /var/lib/shards-kernel-reconcile/reconcile-<id>
+
+# Copy from the root-only snapshot. Refuse a symlinked source so the copy
+# cannot be redirected.
+sudo test -f /var/lib/shards-kernel-incident/incident-<id>/audit.sqlite3
+sudo test ! -L /var/lib/shards-kernel-incident/incident-<id>/audit.sqlite3
+sudo test -f /var/lib/shards-kernel-incident/incident-<id>/provider-journal.sqlite3
+sudo test ! -L /var/lib/shards-kernel-incident/incident-<id>/provider-journal.sqlite3
+sudo cp \
+  /var/lib/shards-kernel-incident/incident-<id>/audit.sqlite3 \
+  /var/lib/shards-kernel-incident/incident-<id>/provider-journal.sqlite3 \
+  /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging/
+
+# Set final file metadata while the staging tree is still root-controlled.
+sudo chown shards-kernel:shards-kernel \
+  /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging/audit.sqlite3 \
+  /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging/provider-journal.sqlite3
+sudo chmod 0600 \
+  /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging/audit.sqlite3 \
+  /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging/provider-journal.sqlite3
+
+# Publish without nesting. -T refuses to treat an existing destination
+# directory as a container for this staging tree; it can still replace an
+# empty destination directory, so the post-acquisition checks above are
+# required.
+sudo mv -T \
+  /var/lib/shards-kernel-reconcile/.reconcile-<id>.staging \
+  /var/lib/shards-kernel-reconcile/reconcile-<id>
+sudo chown shards-kernel:shards-kernel \
+  /var/lib/shards-kernel-reconcile/reconcile-<id>
+```
+
+If the destination appears after the staging directory is created, the block
+stops. The staging directory remains root-owned under the root-owned parent
+and is not inside the handed-off tree. Do not recursively delete the
+service-owned destination; investigate and remove the stale root-owned
+staging directory explicitly, or use a new ID.
+
+Compare each working file's SHA-256 value with the corresponding preserved
+file before reconciliation and again immediately afterwards. Record the
+values and stop on any mismatch. Run the comparison with explicit filenames.
+
+```bash
+sudo sha256sum \
+  /var/lib/shards-kernel-incident/incident-<id>/audit.sqlite3 \
+  /var/lib/shards-kernel-incident/incident-<id>/provider-journal.sqlite3
+sudo -u shards-kernel sha256sum \
+  /var/lib/shards-kernel-reconcile/reconcile-<id>/audit.sqlite3 \
+  /var/lib/shards-kernel-reconcile/reconcile-<id>/provider-journal.sqlite3
+```
+
+The working directory is writable by the service account so SQLite can create
+its read-only `-shm`/`-wal` side files there. Keep the unit stopped and
+exclude all other processes under that UID from handoff through the final
+comparison. A checksum alone cannot rule out concurrent changes, including
+side-file substitution. If the UID or host is suspect, do not accept the
+report. Preserve the root-only originals and escalate for isolated analysis.
 
 ### 3. Establish external ground truth, read-only
 
@@ -292,18 +447,26 @@ stop and treat it as a separate scope incident.
 
 ### 4. Correlate journal and audit, read-only
 
-Run the read-only reconciliation tool against the preserved pair:
+Use the script provisioned from the verified release checkout in the install
+section. Run it as the unprivileged service account against the working copy.
+Record the JSON and exit status even when the tool exits nonzero. Repeat
+the step 2 file comparisons before accepting the report.
 
 ```bash
-python scripts/ops/reconcile_provider_effects.py \
-  --audit-db /var/lib/shards-kernel/incident-<id>/audit.sqlite3 \
-  --journal-db /var/lib/shards-kernel/incident-<id>/provider-journal.sqlite3
+sudo -u shards-kernel /opt/shards-kernel/.venv/bin/python -I \
+  /opt/shards-kernel/scripts/ops/reconcile_provider_effects.py \
+  --audit-db /var/lib/shards-kernel-reconcile/reconcile-<id>/audit.sqlite3 \
+  --journal-db /var/lib/shards-kernel-reconcile/reconcile-<id>/provider-journal.sqlite3
 ```
 
 It opens both files with `mode=ro` and `PRAGMA query_only`, verifies the audit
 hash chain, re-derives the operation id from `request_id`, `permit_id` and
-`params_sha256`, and never writes, retries or fabricates a record. Exit codes
-are `0` clean, `2` incident or attention, `1` tool error.
+`params_sha256`, and never writes, retries or fabricates a record.
+
+Exit codes are snapshot-wide: `0` clean, `2` any incident **or** attention,
+`1` tool error. A clean new operation does not turn the process exit code into
+`0` while an older incident is still present. Read the per-record
+classifications, not only the exit status.
 
 | Classification | Meaning |
 | --- | --- |
@@ -313,10 +476,22 @@ are `0` clean, `2` incident or attention, `1` tool error.
 | `INCIDENT_NOT_APPLIED_NO_OUTCOME` | Journal `NOT_APPLIED`, intent present, outcome absent |
 | `INCIDENT_OUTCOME_MISMATCH` | Outcome exists but its decision contradicts the journal |
 | `INCIDENT_INTENT_MISSING` | Journal terminal state with no matching audit intent |
-| `INCIDENT_JOURNAL_RECORD_MISSING` | Audit intent with no journal row (lost or mismatched journal) |
+| `INCIDENT_JOURNAL_RECORD_MISSING` | Audit intent with no journal row and no proof of a pre-dispatch denial (lost or mismatched journal) |
+| `PREDISPATCH_DENIED` | Audit intent followed by a kernel-generated denial before provider dispatch (for example `REPLAY_DETECTED`, an expired authorisation deadline or a denying runtime hook); no provider effect, but still requires attention |
 | `QUARANTINED_UNKNOWN` | Ambiguous provider effect; human read-back required |
 | `OPEN_OPERATION` | `INTENT`/`DISPATCHED`; never retry automatically |
-| `BINDING_MISMATCH` | Re-derived operation id or provider/action binding disagrees |
+| `BINDING_MISMATCH` | A journal binding disagrees or a provider intent cannot be correlated safely. The latter is listed in `audit_only_incidents` by zero-based ledger position with a null operation ID. |
+
+A verified hash chain can contain unusable provider evidence. Missing, empty
+or malformed parameter hashes cannot prove a denial. Only a subsequent
+outcome with the same request, signed permit and parameter digests can
+account for an intent. A runtime check may deny inside the execution scope
+before provider dispatch. Each such denial applies only to the nearest
+preceding intent with that binding. If a separate attempt with the same
+binding has a complete journalled effect, the report retains that completion
+and lists the denied attempt in `audit_only_pre_dispatch`. The snapshot
+still requires attention. Conflicting outcomes for one intent remain an
+incident. A pre-dispatch denial alone cannot complete a terminal journal row.
 
 An illustrative SQL check is shown below. Every join alias is explicit. A
 previous review sample used `e.request_id = request_id`; an unqualified
@@ -381,11 +556,23 @@ After the incident record is accepted:
 
 ### 7. True recovery acceptance
 
-Recovery is complete only when all of these are observed and recorded:
+After the authorised new operation and replay check, record the health and
+status observations, then stop the unit again. Repeat step 2 with a **new ID**
+and no writers to capture a **fresh consistent pair** of audit and journal
+databases. Preserve the original incident snapshot unchanged. Stage and
+verify a new working copy from the fresh pair and run steps 3–4 against it.
+The pre-recovery working copy cannot establish the outcome of a later request.
+Keep admission closed pending the operator's recovery decision.
+
+Recovery is complete only when all of these are observed and recorded.
 
 1. The preserved audit chain verifies (`replay_and_verify` / restore drill).
-2. Reconciliation exits `0` for the new operation and still reports the old
-   operation as the accepted external exception.
+2. Reconciliation reports `COMPLETE_SUCCEEDED` for the new operation and
+   still reports the old operation as the accepted external exception. The
+   command still exits `2` for the snapshot while that old incident remains;
+   there is no per-record exit code and no whole-snapshot exit `0` claim.
+   Acceptance is the per-record classification plus the recorded external
+   exception, not a zero exit status.
 3. `/health` is healthy and `/status` shows `IDLE` with gateway auth enforced.
 4. Replaying the original permit returns `REPLAY_DETECTED` and the provider
    POST count does not increase.
@@ -400,7 +587,8 @@ Recovery is complete only when all of these are observed and recorded:
 - It cannot distinguish a label added by this operation from a label added by
   another actor at the same time; use external provider audit logs.
 - Read-only WAL access may create `-shm`/`-wal` side files in the directory.
-  Run against a writable evidence directory or a snapshot copy.
+  Run against the writable working copy described in step 2, never against the
+  root-only preserved snapshot.
 - Single-host only. There is no HA, distributed locking or cross-host
   reconciliation.
 - The effect is not exactly-once. Do not claim complete effect evidence in
@@ -411,15 +599,31 @@ Recovery is complete only when all of these are observed and recorded:
 ## Install on Ubuntu/Debian ARM64
 
 The unit targets a native ARM64 Python environment. Validate it on the target
-host; this repository's test environment is Linux x86_64.
+host. This repository's test environment is Linux x86_64. Start from a
+verified checkout of the exact release matching the installed package.
+Use a fresh, root-controlled installation tree. Stop if an existing path is
+symlinked or service-writable. The wheel does not install the operations
+script. Provision it separately and verify access as the service account.
+Use a supported Python with the matching `venv` package. Stage a verified,
+root-controlled offline wheelhouse at `/opt/shards-wheelhouse` containing
+only the matching kernel release and its required crypto dependency wheels
+for this interpreter and platform. Stop if any input is missing or untrusted.
 
 ```bash
 sudo useradd --system --home /opt/shards-kernel --shell /usr/sbin/nologin shards-kernel
-sudo install -d -o shards-kernel -g shards-kernel -m 0750 /opt/shards-kernel
+sudo install -d -o root -g shards-kernel -m 0750 /opt/shards-kernel
+sudo install -d -o root -g root -m 0755 /opt/shards-kernel/scripts/ops
+sudo install -o root -g root -m 0644 scripts/ops/reconcile_provider_effects.py \
+  /opt/shards-kernel/scripts/ops/reconcile_provider_effects.py
 sudo install -d -o root -g shards-kernel -m 0750 /etc/shards-kernel
 sudo install -d -o shards-kernel -g shards-kernel -m 0700 /var/lib/shards-kernel/github-operator
 
-# Install the release into /opt/shards-kernel/.venv (see release verification).
+sudo /usr/bin/python3 -I -m venv /opt/shards-kernel/.venv
+sudo /opt/shards-kernel/.venv/bin/python -I -m pip --isolated install \
+  --no-index --no-cache-dir --only-binary=:all: --find-links=/opt/shards-wheelhouse \
+  'shards-kernel[crypto]'
+sudo -u shards-kernel /opt/shards-kernel/.venv/bin/python -I \
+  /opt/shards-kernel/scripts/ops/reconcile_provider_effects.py --help
 sudo -u shards-kernel /opt/shards-kernel/.venv/bin/python -m shards_kernel doctor --profile service
 
 sudo install -o root -g shards-kernel -m 0640 \

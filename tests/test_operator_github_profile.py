@@ -14,6 +14,7 @@ import sqlite3
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -267,6 +268,19 @@ def test_v3_config_rejects_unsafe_or_ambiguous_profiles(tmp_path, stack, mutate)
     mutate(raw)
     with pytest.raises(ValueError):
         parse_operator_config(raw)
+
+
+def test_v3_validates_journal_resource_before_startup(tmp_path):
+    raw = _raw_config(tmp_path, Ed25519PrivateKey.generate(), "a" * 64, "b" * 64)
+    provider = raw["provider"]
+    provider.update(owner="o" * 99, repo="r" * 100)
+    assert parse_operator_config(raw).provider.owner == provider["owner"]
+    for owner, repo in [("o" * 100, "r" * 100), ("octo\n", "demo"), ("octo", "demo\n")]:
+        provider.update(owner=owner, repo=repo)
+        with pytest.raises(ValueError, match="GitHub"):
+            parse_operator_config(raw)
+    assert not (tmp_path / "audit.sqlite3").exists()
+    assert not (tmp_path / "journal.sqlite3").exists()
 
 
 def test_v3_requires_explicit_gateway_identity(tmp_path, stack):
@@ -683,6 +697,45 @@ def test_outcome_audit_failure_after_provider_effect_is_incident(tmp_path, stack
     assert report["audit_halt_entries"] == 1
 
 
+def test_predispatch_replay_race_is_attention_not_incident(stack, monkeypatch):
+    """A denial between intent and dispatch cannot have produced an effect."""
+    stack.provider.add_issue(7)
+    params = {"issue_number": 7, "label": "triage"}
+    permit = _permit(stack.issuer, "agent-alice", params)
+
+    # Model the threaded race: permit verification saw a fresh nonce, but a
+    # concurrent request records it before this request's post-intent commit.
+    registry = stack.server.kernel._nonce_registry
+    monkeypatch.setattr(registry, "check_and_record", lambda **_kwargs: False)
+
+    status, replay = _submit(
+        stack,
+        _payload("agent-alice", params, "req-race", permit),
+        bearer=stack.alice_token,
+    )
+    assert status == 200
+    assert replay["decision"] == "DENY"
+    assert "REPLAY_DETECTED" in replay["error"]
+    assert stack.provider.post_count == 0
+    assert stack.server.provider_journal.open_operations() == ()
+
+    payloads = _audit_payloads(stack.config.audit_db)
+    assert [
+        entry["audit_phase"]
+        for entry in payloads
+        if entry["request_id"] == "req-race"
+    ] == ["intent", "outcome"]
+
+    report = rec.reconcile(
+        stack.config.audit_db, stack.config.provider.journal_db
+    )
+    assert report["status"] == "ATTENTION"
+    assert report["audit_only_incidents"] == []
+    [denied] = report["audit_only_pre_dispatch"]
+    assert denied["classification"] == rec.PREDISPATCH_DENIED
+    assert denied["outcome_error"] == "REPLAY_DETECTED"
+
+
 def test_incident_restart_boots_idle_but_never_repairs_old_outcome(tmp_path, stack):
     status, params, permit = _induce_outcome_audit_incident(stack, "incident-1")
     assert status == 500
@@ -690,7 +743,20 @@ def test_incident_restart_boots_idle_but_never_repairs_old_outcome(tmp_path, sta
 
     # A process restart does not persist the in-memory HALTED state: the kernel
     # boots IDLE over a ledger whose last provider operation has no outcome.
+    def snapshot(name):
+        directory = tmp_path / name
+        directory.mkdir()
+        paths = []
+        for source in (stack.config.audit_db, stack.config.provider.journal_db):
+            target = directory / source.name
+            with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(target)) as dst:
+                src.backup(dst)
+            paths.append(target)
+        return paths
+
     stack.server.stop()
+    original = snapshot("original")
+    original_bytes = [path.read_bytes() for path in original]
     stack.server = stack.build()
     stack.server.start(blocking=False)
     stack.base = "http://127.0.0.1:" + str(stack.server._server.server_address[1])
@@ -727,9 +793,13 @@ def test_incident_restart_boots_idle_but_never_repairs_old_outcome(tmp_path, sta
         if entry["request_id"] == "incident-1"
     ] == ["intent"]
 
-    report = rec.reconcile(
-        stack.config.audit_db, stack.config.provider.journal_db
-    )
+    stack.server.stop()
+    fresh_audit, fresh_journal = snapshot("post-recovery")
+    assert [path.read_bytes() for path in original] == original_bytes
+    original_audit, original_journal = original
+    previous = rec.reconcile(original_audit, original_journal)
+    assert [item["request_id"] for item in previous["records"]] == ["incident-1"]
+    report = rec.reconcile(fresh_audit, fresh_journal)
     assert report["status"] == "INCIDENT"
     old = [
         item for item in report["records"] if item["request_id"] == "incident-1"
